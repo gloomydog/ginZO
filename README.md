@@ -1,0 +1,72 @@
+# ginZO
+
+English | [日本語](README.ja.md)
+
+A privacy-focused desktop client for [Matrix](https://matrix.org), written in Rust with
+[matrix-rust-sdk](https://github.com/matrix-org/matrix-rust-sdk) and [egui](https://github.com/emilk/egui).
+Linux only for now. The interface is available in English and Japanese.
+
+![ginZO](assets/icon-256.png)
+
+## Features
+
+- **End-to-end encryption** with device verification (emoji SAS), key backup and recovery keys
+- **Invisible Cryptography (MSC4153)**: messages from devices their owner hasn't verified are hidden,
+  and room keys are only shared with cross-signed devices
+- **Sign in with OAuth 2.0** (next-gen Matrix auth) or a password on older servers; **multiple accounts**
+- **Simplified Sliding Sync (MSC4186)** for fast startup, with classic `/sync` as a fallback
+- **Post-quantum TLS**: X25519MLKEM768 hybrid key exchange is preferred and can be required
+- **Encrypted local storage**: keys, messages and media cache are encrypted; the key lives in the system keyring
+  or behind a startup passphrase, with auto-lock
+- **Duress passphrase**: unlocking with it silently wipes local data and signs the device out on the server
+- **Low-metadata mode**: always offline presence, generic device name and user agent,
+  no original file names, randomized send delay
+- Images, video and files (EXIF/XMP removed before sending), replies, edits, deletion
+- **Reactions** and **custom emoji / stickers (MSC2545 image packs)**
+- Spaces, room creation, command palette (Ctrl+K), light/dark themes, translucent window
+
+## Build
+
+Requirements: Rust 1.96 or newer, and
+
+| Distribution  | Packages |
+|---------------|----------|
+| Debian/Ubuntu | `build-essential pkg-config libsqlite3-dev libxkbcommon-dev fonts-noto-cjk` |
+| Fedora        | `gcc pkgconf sqlite-devel libxkbcommon-devel google-noto-sans-cjk-fonts` |
+| Arch          | `base-devel pkgconf sqlite libxkbcommon noto-fonts-cjk` |
+
+```sh
+git clone https://github.com/gloomydog/ginzo.git
+cd ginzo
+cargo run --release
+```
+
+To add ginZO to your application menu with its icon:
+
+```sh
+./install-desktop.sh            # installs to ~/.local/bin and ~/.local/share
+./install-desktop.sh --uninstall
+```
+
+To look at the interface without a server or any local data: `GINZO_DEMO=1 cargo run --release`
+(add `ja` for Japanese, `light` for the light theme, e.g. `GINZO_DEMO=ja,light`).
+
+## Usage tips
+
+- Click a message to react or reply; right-click for copy, edit and delete
+- Settings → Emoji: add your own emoji and stickers; type `:shortcode:` in a message to use them
+- Settings → Appearance → Language: English / 日本語
+- Commands: `/me`, `/join #room:server`, `/leave`, `/file`, `/verify`, `/lowmeta on|off`, `/help`
+
+## Data
+
+Local data is stored in `~/.local/share/ginzo/` (encrypted). Media you open is written to
+`$XDG_RUNTIME_DIR/ginzo/media` and deleted on exit.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
+
+## License
+
+[MIT](LICENSE)

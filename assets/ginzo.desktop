@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=ginZO
+GenericName=Matrix Chat
+GenericName[ja]=Matrix チャット
+Comment=Secure, end-to-end encrypted chat on Matrix
+Comment[ja]=Matrix で、エンドツーエンド暗号化された安全なチャット
+Exec=ginzo
+Icon=ginzo
+Terminal=false
+Categories=Network;Chat;InstantMessaging;
+Keywords=ginzo;matrix;chat;messenger;
+StartupWMClass=ginzo

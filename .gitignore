@@ -1,0 +1,8 @@
+/target
+*.bak
+*.orig
+*.swp
+.DS_Store
+# ローカルの設定・秘密（念のため）
+.env
+*.local.json
