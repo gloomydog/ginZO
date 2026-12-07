@@ -86,6 +86,16 @@ To look at the interface without a server or any local data: `GINZO_DEMO=1 cargo
 - Settings → Appearance → Language: English / 日本語
 - Commands: `/me`, `/join #room:server`, `/leave`, `/file`, `/verify`, `/lowmeta on|off`, `/help`
 
+## Japanese / CJK input (IME)
+
+ginZO uses your system input method (fcitx5, IBus, …) directly. On **KDE Plasma (Wayland)**,
+input methods only reach Wayland apps through KWin: open System Settings → Keyboard →
+Virtual Keyboard, select **Fcitx 5 Wayland Launcher** (the plain "Fcitx 5" entry may not
+work), apply, then restart ginZO.
+
+Workaround without changing settings: run ginZO under XWayland with `WAYLAND_DISPLAY= ginzo`
+(needs `XMODIFIERS=@im=fcitx`, which fcitx5 normally sets).
+
 ## Data
 
 Local data is stored in `~/.local/share/ginzo/` (encrypted). Media you open is written to

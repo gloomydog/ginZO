@@ -50,6 +50,13 @@ install -Dm644 ginzo.desktop ~/.local/share/applications/ginzo.desktop
 ## 言語
 - ⚙ Settings → Appearance → Language で English / 日本語 を切り替え（すぐ反映）。ログイン画面の下でも選べる
 
+## 日本語入力（IME）
+- OS の入力メソッド（fcitx5 / IBus など）をそのまま使う。入力欄で切り替えキー（半角/全角 など）を押せば日本語になる
+- **KDE Plasma（Wayland）** では、KWin 経由でないと Wayland アプリに IME がつながらない。
+  システム設定 → キーボード → 仮想キーボード で **Fcitx 5 Wayland Launcher** を選んで適用し、ginZO を起動し直す
+  （ただの「Fcitx 5」では入力できないことがある）
+- 設定を変えずに試すなら XWayland で起動：`WAYLAND_DISPLAY= ginzo`（`XMODIFIERS=@im=fcitx` が必要。通常は fcitx5 が設定済み）
+
 ## 画像・動画の送受信
 - 入力欄左の 📎 ボタン、またはファイルをウィンドウにドロップすると選択中のルームへ送信
 - 受信した画像はタイムラインにプレビュー表示。クリック／Open で既定のアプリで開く
