@@ -32,6 +32,25 @@ Linux only for now. The interface is available in English and Japanese.
 - **Reactions** and **custom emoji / stickers (MSC2545 image packs)**
 - Spaces, room creation, command palette (Ctrl+K), light/dark themes, translucent window
 
+## Download
+
+A prebuilt binary for x86_64 Linux is on the [Releases page](https://github.com/gloomydog/ginZO/releases/latest)
+(`ginzo-<version>-x86_64-linux.tar.gz`, built with fat LTO).
+
+- It needs **glibc 2.43 or newer** (e.g. current Arch Linux) and **SQLite 3** (`libsqlite3`).
+  On older distributions, build from source (below).
+- Check the download with the `.sha256` file: `sha256sum -c ginzo-*.tar.gz.sha256`
+
+```sh
+tar xzf ginzo-0.1.0-x86_64-linux.tar.gz
+cd ginzo-0.1.0-x86_64-linux
+./ginzo
+# optional: add it to your application menu
+install -Dm755 ginzo ~/.local/bin/ginzo
+install -Dm644 ginzo.png ~/.local/share/icons/hicolor/256x256/apps/ginzo.png
+install -Dm644 ginzo.desktop ~/.local/share/applications/ginzo.desktop
+```
+
 ## Build
 
 Requirements: Rust 1.96 or newer, and
@@ -44,9 +63,11 @@ Requirements: Rust 1.96 or newer, and
 
 ```sh
 git clone https://github.com/gloomydog/ginZO.git
-cd ginzo
+cd ginZO
 cargo run --release
 ```
+
+For the same optimized build as the release binary (fat LTO, slow): `cargo build --profile dist` (output: `target/dist/ginzo`).
 
 To add ginZO to your application menu with its icon:
 

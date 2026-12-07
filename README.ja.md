@@ -13,6 +13,22 @@ Matrix 用のデスクトップクライアント（Linux）。エンドツー�
   <img src="assets/screenshots/chat.png" alt="チャット画面" width="49%">
 </p>
 
+## ダウンロード
+x86_64 Linux 用のビルド済みバイナリを [Releases](https://github.com/gloomydog/ginZO/releases/latest) に置いています
+（`ginzo-<バージョン>-x86_64-linux.tar.gz`、fat LTO でビルド）。
+- **glibc 2.43 以上**（今の Arch Linux など）と **SQLite 3**（libsqlite3）が必要。古いディストリビューションでは下の手順でソースからビルドしてください
+- ダウンロードしたファイルは `.sha256` で確認できる：`sha256sum -c ginzo-*.tar.gz.sha256`
+
+```sh
+tar xzf ginzo-0.1.0-x86_64-linux.tar.gz
+cd ginzo-0.1.0-x86_64-linux
+./ginzo
+# アプリ一覧に登録する場合
+install -Dm755 ginzo ~/.local/bin/ginzo
+install -Dm644 ginzo.png ~/.local/share/icons/hicolor/256x256/apps/ginzo.png
+install -Dm644 ginzo.desktop ~/.local/share/applications/ginzo.desktop
+```
+
 ## 必要なもの
 - Rust (rustup) 1.96以上（rustup update で更新）
 - Debian/Ubuntu: sudo apt install build-essential pkg-config libsqlite3-dev libxkbcommon-dev fonts-noto-cjk
@@ -21,8 +37,10 @@ Matrix 用のデスクトップクライアント（Linux）。エンドツー�
 
 ## 起動
     git clone https://github.com/gloomydog/ginZO.git
-    cd ginzo
+    cd ginZO
     cargo run --release
+
+配布用と同じ最適化（fat LTO）でビルドするには `cargo build --profile dist`（target/dist/ginzo に出る。時間がかかる）
 
 ## デスクトップに登録（アイコン付き）
     ./install-desktop.sh
