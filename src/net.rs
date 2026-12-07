@@ -35,6 +35,16 @@ pub struct Settings {
     /// UI の言語
     #[serde(default)]
     pub language: crate::i18n::Language,
+    /// 起動中に新着メッセージをデスクトップ通知で知らせる
+    #[serde(default = "yes")]
+    pub notifications: bool,
+    /// 通知にルーム名・送信者・本文を出す（オフなら「新着メッセージ」だけ）
+    #[serde(default = "yes")]
+    pub notify_preview: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn default_auto_lock() -> u32 {
@@ -47,7 +57,7 @@ fn full_opacity() -> f32 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { low_metadata: false, strict_pq: false, theme: Theme::System, opacity: 1.0, auto_lock_mins: default_auto_lock(), language: Default::default() }
+        Self { low_metadata: false, strict_pq: false, theme: Theme::System, opacity: 1.0, auto_lock_mins: default_auto_lock(), language: Default::default(), notifications: true, notify_preview: true }
     }
 }
 

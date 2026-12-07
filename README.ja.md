@@ -20,8 +20,8 @@ x86_64 Linux 用のビルド済みバイナリを [Releases](https://github.com/
 - ダウンロードしたファイルは `.sha256` で確認できる：`sha256sum -c ginzo-*.tar.gz.sha256`
 
 ```sh
-tar xzf ginzo-0.1.0-x86_64-linux.tar.gz
-cd ginzo-0.1.0-x86_64-linux
+tar xzf ginzo-0.2.0-x86_64-linux.tar.gz
+cd ginzo-0.2.0-x86_64-linux
 ./ginzo
 # アプリ一覧に登録する場合
 install -Dm755 ginzo ~/.local/bin/ginzo
@@ -67,6 +67,16 @@ Arch Linux・KDE Plasma（Wayland）で、配布用ビルド（`cargo build --pr
 | RSS | 約 192 MiB | 共有ライブラリやフォントも含めた全体 |
 
 実際のアカウントでは、開いたルームや画像の量に応じて増える。
+
+## 通知・未読・リンク
+- アプリの起動中、見ていないルームに新着メッセージが届くとデスクトップ通知を出す。通知をクリックするとそのルームを開く
+- ⚙ Settings → Notifications でオン／オフと、内容（ルーム名・送信者・本文）を表示するかを選べる。ロック中は「新着メッセージ」とだけ表示。他のクライアントでミュートしたルームは通知しない
+- ルーム名の横に未読数を表示。どこまで読んだかはこの端末の暗号化ストアにだけ記録し、既読通知はサーバーに送らない
+- メッセージ中の http:// / https:// のリンクはクリックでブラウザで開く（それ以外のスキームは開かない）
+
+## アカウント設定
+- ⚙ Settings → Account：プロフィール画像（メタデータを除去してからアップロード）、表示名、メールアドレス・電話番号の追加と削除
+- matrix.org のようにアカウント管理を OAuth（MAS）に任せているサーバーでは、メール・電話番号はサーバーのアカウントページで変更する（ボタンで開く）
 
 ## 画像・動画の送受信
 - 入力欄左の 📎 ボタン、またはファイルをウィンドウにドロップすると選択中のルームへ送信
@@ -127,6 +137,8 @@ Arch Linux・KDE Plasma（Wayland）で、配布用ビルド（`cargo build --pr
 ## 過去のメッセージを読む（鍵のバックアップ）
 - ⚙ Settings → Security → Key backup に回復キー（またはセキュリティフレーズ）を入れて Restore
 - Element で書き出した鍵ファイル（Export E2E room keys）も「Import from a key file instead」から読み込める
+- ⚙ Settings → Security → Export room keys：部屋の鍵をパスフレーズ付きのファイルに書き出す（Element と同じ形式）
+- ⚙ Settings → Devices：この端末のセッション ID とセッションキー（指紋）を表示。手動での検証に使う
 - 復号できないメッセージがあるルームには「Restore…」の案内が出る
 
 ## スペース・見た目

@@ -334,7 +334,9 @@ struct Toast {
 
 #[derive(Clone, Copy, PartialEq)]
 enum SettingsTab {
+    Account,
     Appearance,
+    Notifications,
     Privacy,
     Security,
     Devices,
@@ -496,6 +498,8 @@ struct App {
     /// 回復キー入力欄・鍵ファイルのパスフレーズ入力欄
     recovery_key: String,
     import_pass: String,
+    /// 鍵の書き出しに使うパスフレーズ（確認用と 2 つ）
+    export_pass: [String; 2],
     /// (復元済みか, 状態の説明, サーバーにバックアップがあるか)
     recovery: Option<(bool, String, bool)>,
     restoring: bool,
@@ -537,6 +541,26 @@ struct App {
     frame: u64,
     /// 追加する絵文字のショートコードと用途（0: 両方, 1: 絵文字のみ, 2: ステッカーのみ）
     new_emote: (String, u8),
+    /// ルームごとの未読メッセージ（イベント → 時刻）
+    unread: HashMap<OwnedRoomId, HashMap<OwnedEventId, u64>>,
+    /// 端末内に保存している既読位置
+    markers: backend::ReadMarkers,
+    /// ウィンドウにフォーカスがある
+    focused: bool,
+    /// 次のフレームでウィンドウを前に出す（通知が押された）
+    raise_window: bool,
+    /// 編集中の表示名（None は編集していない）
+    name_edit: Option<String>,
+    /// (登録済みのメール・電話番号, 変更はこの URL のページで)
+    threepids: Option<(Vec<backend::ThreePid>, Option<String>)>,
+    threepids_requested: bool,
+    /// 入力欄：メールアドレス、国コード、電話番号、SMS のコード、パスワード
+    tp_email: String,
+    tp_country: String,
+    tp_phone: String,
+    tp_code: String,
+    tp_password: String,
+    tp_step: Option<backend::ThreePidStep>,
 }
 
 impl App {
@@ -593,6 +617,7 @@ impl App {
             settings_tab: SettingsTab::Appearance,
             recovery_key: String::new(),
             import_pass: String::new(),
+            export_pass: [String::new(), String::new()],
             recovery: None,
             restoring: false,
             reply_to: None,
@@ -620,6 +645,19 @@ impl App {
             emoji_ok: None,
             frame: 0,
             new_emote: (String::new(), 0),
+            unread: HashMap::new(),
+            markers: backend::ReadMarkers::default(),
+            focused: true,
+            raise_window: false,
+            name_edit: None,
+            threepids: None,
+            threepids_requested: false,
+            tp_email: String::new(),
+            tp_country: String::new(),
+            tp_phone: String::new(),
+            tp_code: String::new(),
+            tp_password: String::new(),
+            tp_step: None,
         }
     }
 
@@ -641,6 +679,9 @@ impl App {
         }
         self.recovery_key.zeroize();
         self.import_pass.zeroize();
+        for p in &mut self.export_pass {
+            p.zeroize();
+        }
         self.unlock_pass.zeroize();
         if let Some((_, _, pw, _)) = self.remove_device.as_mut() {
             pw.zeroize();
@@ -888,7 +929,38 @@ impl App {
     }
 
     fn handle(&mut self, ev: Ev) {
+        if let Ev::Message { room, msg } = &ev {
+            self.track_unread(room, msg);
+        }
         match ev {
+            Ev::ReadMarkers(m) => self.markers = m,
+            Ev::OpenRoom(room) => {
+                self.raise_window = true;
+                if self.rooms.iter().any(|r| r.id == room) {
+                    if !self.visible_rooms().iter().any(|r| r.id == room) {
+                        self.space = None;
+                    }
+                    self.select(room);
+                }
+            }
+            Ev::ThreePids { list, manage_url } => self.threepids = Some((list, manage_url)),
+            Ev::ThreePidStep(step) => {
+                match &step {
+                    backend::ThreePidStep::Done => {
+                        self.tp_email.clear();
+                        self.tp_phone.clear();
+                        self.tp_code.clear();
+                        self.tp_password.zeroize();
+                        self.toast(t("Added to your account").into());
+                    }
+                    backend::ThreePidStep::NeedsPassword => self.tp_password.zeroize(),
+                    _ => {}
+                }
+                self.tp_step = match step {
+                    backend::ThreePidStep::Done => None,
+                    s => Some(s),
+                };
+            }
             Ev::OAuthWaiting { url } => {
                 self.oauth_wait = Some(url);
                 self.status.clear();
@@ -1167,6 +1239,14 @@ impl App {
 
     /// 表示中のアカウントに紐づく画面の状態を捨てる
     fn reset_account_view(&mut self) {
+        self.unread.clear();
+        self.markers = backend::ReadMarkers::default();
+        self.name_edit = None;
+        self.threepids = None;
+        self.threepids_requested = false;
+        self.tp_step = None;
+        self.tp_code.clear();
+        self.tp_password.zeroize();
         self.sync_mode = None;
         self.verify_prompt_dismissed = false;
         self.own_verified = None;
@@ -1258,7 +1338,56 @@ impl App {
         }
     }
 
+    /// 届いたメッセージを未読として数える（既読位置より新しく、今見ていないルームのもの）
+    fn track_unread(&mut self, room: &OwnedRoomId, m: &Msg) {
+        if let Some(target) = &m.redacts {
+            for u in self.unread.values_mut() {
+                u.remove(target);
+            }
+            self.unread.retain(|_, u| !u.is_empty());
+            return;
+        }
+        if m.reaction.is_some() || m.edit_of.is_some() || m.deleted || self.decoy {
+            return;
+        }
+        let marker = self.markers.rooms.get(room).copied().unwrap_or(self.markers.default);
+        if m.ts <= marker {
+            return;
+        }
+        if m.sender_id.as_str() == self.me {
+            // 自分が（別の端末からでも）書いたなら、そこまでは読んでいる
+            self.unread.remove(room);
+            self.set_marker(room, m.ts);
+            return;
+        }
+        if self.focused && !self.locked && self.selected.as_ref() == Some(room) {
+            self.set_marker(room, m.ts);
+            return;
+        }
+        self.unread.entry(room.clone()).or_default().insert(m.event_id.clone(), m.ts);
+    }
+
+    fn set_marker(&mut self, room: &OwnedRoomId, ts: u64) {
+        let e = self.markers.rooms.entry(room.clone()).or_insert(0);
+        if ts > *e {
+            *e = ts;
+            self.cmd(Cmd::MarkRead { room: room.clone(), ts });
+        }
+    }
+
+    /// ルームの未読をすべて読んだことにする
+    fn mark_room_read(&mut self, room: &OwnedRoomId) {
+        if let Some(ts) = self.unread.remove(room).and_then(|u| u.into_values().max()) {
+            self.set_marker(room, ts);
+        }
+    }
+
+    fn unread_count(&self, room: &OwnedRoomId) -> usize {
+        self.unread.get(room).map_or(0, |u| u.len())
+    }
+
     fn select(&mut self, id: OwnedRoomId) {
+        self.mark_room_read(&id);
         if self.selected.as_ref() != Some(&id) {
             self.reply_to = None;
             if self.editing.take().is_some() {
@@ -1738,10 +1867,13 @@ impl App {
                     ui.vertical(|ui| {
                         ui.set_width(130.0);
                         ui.spacing_mut().item_spacing.y = 4.0;
-                        let mut tabs = vec![
-                            (SettingsTab::Appearance, t("🎨  Appearance")),
-                            (SettingsTab::Privacy, t("👁  Privacy")),
-                        ];
+                        let mut tabs = Vec::new();
+                        if !self.decoy {
+                            tabs.push((SettingsTab::Account, t("👤  Account")));
+                        }
+                        tabs.push((SettingsTab::Appearance, t("🎨  Appearance")));
+                        tabs.push((SettingsTab::Notifications, t("🔔  Notifications")));
+                        tabs.push((SettingsTab::Privacy, t("👁  Privacy")));
                         if !self.decoy {
                             tabs.push((SettingsTab::Security, t("🔐  Security")));
                             tabs.push((SettingsTab::Devices, t("💻  Devices")));
@@ -1767,6 +1899,40 @@ impl App {
                         ui.vertical(|ui| {
                         ui.set_width(450.0);
                         match self.settings_tab {
+                            SettingsTab::Account => {
+                                if let Some(c) = self.account_tab(ui) {
+                                    cmd = Some(c);
+                                }
+                            }
+                            SettingsTab::Notifications => {
+                                widgets::card(ui, t("Desktop notifications"), |ui| {
+                                    widgets::setting_row(
+                                        ui,
+                                        t("Notify me about new messages"),
+                                        t("While the app is running, show a notification for messages in rooms you aren't looking at. Rooms muted in another client stay silent."),
+                                        |ui| {
+                                            widgets::toggle(ui, &mut new_settings.notifications);
+                                        },
+                                    );
+                                    ui.separator();
+                                    widgets::setting_row(
+                                        ui,
+                                        t("Show message content"),
+                                        t("Show the room, the sender and the text. When off, or while the app is locked, notifications only say “New message”."),
+                                        |ui| {
+                                            ui.add_enabled_ui(new_settings.notifications, |ui| {
+                                                widgets::toggle(ui, &mut new_settings.notify_preview);
+                                            });
+                                        },
+                                    );
+                                });
+                                widgets::card(ui, t("Unread messages"), |ui| {
+                                    ui.add(egui::Label::new(t(
+                                        "The number next to a room counts messages you haven't opened yet. What you have read is \
+                                         remembered only on this device, so it is never sent to the server.",
+                                    )).wrap());
+                                });
+                            }
                             SettingsTab::Appearance => {
                                 widgets::card(ui, t("Language"), |ui| {
                                     ui.weak(t("Language of the app's menus and messages."));
@@ -1902,6 +2068,41 @@ impl App {
                                         });
                                     });
                                 });
+                                widgets::card(ui, t("Export room keys"), |ui| {
+                                    ui.add(egui::Label::new(t(
+                                        "Save the keys for your encrypted messages to a file protected by a passphrase. \
+                                         Import it in another app (or here later) to read your old messages without key backup.",
+                                    )).wrap());
+                                    egui::Grid::new("exportgrid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                                        ui.label(t("File passphrase"));
+                                        ui.add(egui::TextEdit::singleline(&mut self.export_pass[0]).password(true).desired_width(220.0));
+                                        ui.end_row();
+                                        ui.label(t("Repeat"));
+                                        ui.add(egui::TextEdit::singleline(&mut self.export_pass[1]).password(true).desired_width(220.0));
+                                        ui.end_row();
+                                    });
+                                    let [a, b] = &self.export_pass;
+                                    let problem = if a.is_empty() {
+                                        None
+                                    } else if a.chars().count() < 8 {
+                                        Some(t("Use at least 8 characters"))
+                                    } else if a != b {
+                                        Some(t("The passphrases don't match"))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(p) = problem {
+                                        ui.colored_label(amber, p);
+                                    }
+                                    let ok = !a.is_empty() && problem.is_none();
+                                    if ui.add_enabled(ok, egui::Button::new(t("Export keys…"))).clicked() {
+                                        cmd = Some(Cmd::ExportKeysFile { passphrase: Zeroizing::new(self.export_pass[0].clone()) });
+                                        for p in &mut self.export_pass {
+                                            p.zeroize();
+                                        }
+                                    }
+                                    ui.weak(t("Anyone with the file and its passphrase can read your encrypted messages. Keep both safe."));
+                                });
                                 widgets::card(ui, t("Startup passphrase"), |ui| {
                                     if lock {
                                         ui.colored_label(green, t("🔐 A passphrase is required to start the app"));
@@ -2005,6 +2206,36 @@ impl App {
                                     self.devices_requested = true;
                                     cmd = Some(Cmd::ListDevices);
                                 }
+                                if let Some(d) = self.devices.as_ref().and_then(|v| v.iter().find(|d| d.current)) {
+                                    widgets::card(ui, t("Encryption details of this device"), |ui| {
+                                        ui.add(egui::Label::new(t(
+                                            "To verify this device by hand, check that another device shows the same session key. These values are public; they are safe to share.",
+                                        )).wrap());
+                                        ui.horizontal(|ui| {
+                                            ui.label(t("Session ID"));
+                                            ui.label(egui::RichText::new(d.id.as_str()).monospace());
+                                            if ui.small_button(t("⎘ Copy")).clicked() {
+                                                ui.ctx().copy_text(d.id.to_string());
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label(t("Session key"));
+                                            if let Some(k) = &d.key {
+                                                if ui.small_button(t("⎘ Copy")).clicked() {
+                                                    ui.ctx().copy_text(k.clone());
+                                                }
+                                            }
+                                        });
+                                        match &d.key {
+                                            Some(k) => {
+                                                ui.add(egui::Label::new(egui::RichText::new(group4(k)).monospace().size(14.0)).wrap());
+                                            }
+                                            None => {
+                                                ui.weak(t("Unknown"));
+                                            }
+                                        }
+                                    });
+                                }
                                 widgets::card(ui, t("Your devices"), |ui| {
                                     ui.horizontal(|ui| {
                                         ui.add(egui::Label::new(
@@ -2038,6 +2269,10 @@ impl App {
                                                     info.push_str(&format!("  ·  {ip}"));
                                                 }
                                                 ui.add(egui::Label::new(egui::RichText::new(info).small().weak()).wrap());
+                                                if let (Some(k), false) = (&d.key, d.current) {
+                                                    ui.add(egui::Label::new(egui::RichText::new(format!("🔑 {}", group4(k))).small().monospace().weak()).wrap())
+                                                        .on_hover_text(t("Session key"));
+                                                }
                                                 match d.verified {
                                                     Some(true) => {
                                                         ui.label(egui::RichText::new(t("✔ Verified")).small().color(green));
@@ -2251,6 +2486,153 @@ impl App {
         if lock_now {
             self.lock(ctx);
         }
+    }
+
+    /// 設定の「アカウント」タブ。送るコマンドを返す
+    fn account_tab(&mut self, ui: &mut egui::Ui) -> Option<Cmd> {
+        let mut cmd = None;
+        widgets::card(ui, t("Profile"), |ui| {
+            ui.horizontal(|ui| {
+                let name = self.own_name.clone().unwrap_or_else(|| widgets::short_name(&self.me).to_owned());
+                widgets::avatar(ui, &self.me, &name, self.own_avatar.as_ref(), 64.0);
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new(&name).strong().size(16.0));
+                    ui.weak(&self.me);
+                    ui.horizontal(|ui| {
+                        if ui.button(t("Change picture…")).clicked() {
+                            cmd = Some(Cmd::PickAvatar);
+                        }
+                        if self.own_avatar.is_some() && ui.button(t("Remove picture")).clicked() {
+                            cmd = Some(Cmd::RemoveAvatar);
+                        }
+                    });
+                });
+            });
+            ui.weak(t("Location and camera data are removed from the picture before it is uploaded. Everyone in your rooms can see it."));
+            ui.separator();
+            ui.label(t("Display name"));
+            ui.horizontal(|ui| {
+                let edit = self.name_edit.get_or_insert_with(|| self.own_name.clone().unwrap_or_default());
+                let r = ui.add(egui::TextEdit::singleline(edit).desired_width(260.0).hint_text(widgets::short_name(&self.me)));
+                let changed = Some(edit.trim()) != self.own_name.as_deref().map(str::trim);
+                if ui.add_enabled(changed, egui::Button::new(t("Save"))).clicked()
+                    || (changed && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
+                    cmd = Some(Cmd::SetDisplayName { name: edit.clone() });
+                }
+            });
+        });
+
+        if !self.threepids_requested {
+            self.threepids_requested = true;
+            cmd = Some(Cmd::ListThreePids);
+        }
+        widgets::card(ui, t("Email addresses and phone numbers"), |ui| {
+            ui.add(egui::Label::new(t(
+                "Used to reset your password and, if you allow it, to let people find you. Other people can't see them.",
+            )).wrap());
+            let Some((list, manage)) = self.threepids.clone() else {
+                ui.spinner();
+                return;
+            };
+            for p in &list {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let icon = if p.medium == "email" { "✉" } else { "📞" };
+                    ui.label(format!("{icon}  {}", p.address));
+                    if manage.is_none() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(t("Remove")).clicked() {
+                                cmd = Some(Cmd::RemoveThreePid { medium: p.medium.clone(), address: p.address.clone() });
+                            }
+                        });
+                    }
+                });
+            }
+            if list.is_empty() {
+                ui.weak(t("None added"));
+            }
+            ui.separator();
+            if let Some(url) = manage {
+                // OAuth（MAS）のサーバーではクライアントから変えられない
+                ui.add(egui::Label::new(t("Your server manages these on its account page.")).wrap());
+                if ui.button(t("Open account page")).clicked() {
+                    if let Err(e) = secure::open_url(&url) {
+                        self.status = tf("Error: {}", &[&e]);
+                    }
+                }
+                return;
+            }
+            match &self.tp_step {
+                Some(backend::ThreePidStep::EmailSent(addr)) => {
+                    ui.add(egui::Label::new(tf("We sent an email to {}. Open the link in it, then press Continue.", &[addr])).wrap());
+                    ui.horizontal(|ui| {
+                        if ui.button(t("Continue")).clicked() {
+                            cmd = Some(Cmd::FinishThreePid { password: None });
+                        }
+                        if ui.button(t("Cancel")).clicked() {
+                            self.tp_step = None;
+                            cmd = Some(Cmd::CancelThreePid);
+                        }
+                    });
+                }
+                Some(backend::ThreePidStep::CodeSent(num)) => {
+                    ui.add(egui::Label::new(tf("We sent a code by SMS to {}. Enter it here.", &[num])).wrap());
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.tp_code).desired_width(120.0).hint_text("123456"));
+                        if ui.add_enabled(!self.tp_code.trim().is_empty(), egui::Button::new(t("Confirm"))).clicked() {
+                            cmd = Some(Cmd::SubmitPhoneCode { code: self.tp_code.clone() });
+                        }
+                        if ui.button(t("Cancel")).clicked() {
+                            self.tp_step = None;
+                            self.tp_code.clear();
+                            cmd = Some(Cmd::CancelThreePid);
+                        }
+                    });
+                }
+                Some(backend::ThreePidStep::NeedsPassword) => {
+                    ui.label(t("Enter your account password to finish."));
+                    ui.horizontal(|ui| {
+                        let r = ui.add(egui::TextEdit::singleline(&mut self.tp_password).password(true).desired_width(200.0));
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (ui.add_enabled(!self.tp_password.is_empty(), egui::Button::new(t("Confirm"))).clicked() || enter)
+                            && !self.tp_password.is_empty()
+                        {
+                            let pw = Zeroizing::new(std::mem::take(&mut self.tp_password));
+                            cmd = Some(Cmd::FinishThreePid { password: Some(pw) });
+                        }
+                        if ui.button(t("Cancel")).clicked() {
+                            self.tp_step = None;
+                            self.tp_password.zeroize();
+                            cmd = Some(Cmd::CancelThreePid);
+                        }
+                    });
+                }
+                Some(backend::ThreePidStep::Done) | None => {
+                    ui.label(t("Add an email address"));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.tp_email).desired_width(260.0).hint_text("name@example.com"));
+                        if ui.add_enabled(self.tp_email.contains('@'), egui::Button::new(t("Add"))).clicked() {
+                            cmd = Some(Cmd::AddEmail { email: self.tp_email.clone() });
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(t("Add a phone number"));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.tp_country).desired_width(40.0).char_limit(2).hint_text("JP"))
+                            .on_hover_text(t("Country code (2 letters)"));
+                        ui.add(egui::TextEdit::singleline(&mut self.tp_phone).desired_width(200.0).hint_text("09012345678"));
+                        let ok = self.tp_country.trim().len() == 2 && self.tp_phone.chars().filter(char::is_ascii_digit).count() >= 4;
+                        if ui.add_enabled(ok, egui::Button::new(t("Add"))).clicked() {
+                            cmd = Some(Cmd::AddPhone { country: self.tp_country.clone(), number: self.tp_phone.clone() });
+                        }
+                    });
+                    ui.weak(t("Many servers (including matrix.org) don't support phone numbers."));
+                }
+            }
+        });
+        cmd
     }
 
     fn dialog_window(&mut self, ctx: &egui::Context) {
@@ -2776,7 +3158,8 @@ impl App {
                         }
                     };
                     let badge = if r.encrypted { "🔒" } else { "🔓" };
-                    let resp = widgets::list_row(ui, sel, r.id.as_str(), &r.name, img, badge);
+                    let unread = self.unread_count(&r.id);
+                    let resp = widgets::list_row(ui, sel, r.id.as_str(), &r.name, img, badge, unread);
                     if resp.clicked() {
                         clicked = Some(r.id.clone());
                     }
@@ -3423,9 +3806,122 @@ fn emote_placeholder(ui: &mut egui::Ui, size: f32) -> egui::Response {
 }
 
 /// 本文（カスタム絵文字は画像にする。絵文字だけの本文は大きく出す）
+/// 鍵を 4 文字ずつ区切って読みやすくする（Element と同じ表示）
+fn group4(k: &str) -> String {
+    k.chars().collect::<Vec<_>>().chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(" ")
+}
+
+/// 本文中の http(s) リンクの位置（バイト範囲）
+fn find_links(s: &str) -> Vec<std::ops::Range<usize>> {
+    // 日本語の文に続けて書かれた URL のため、全角の文字・記号でも区切る
+    let stop = |c: char| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '<' | '>' | '"' | '`' | '\\')
+            || matches!(c as u32, 0x3000..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF)
+    };
+    let lower = s.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let Some(p) = [lower[i..].find("https://"), lower[i..].find("http://")].into_iter().flatten().min() else {
+            break;
+        };
+        let start = i + p;
+        // 単語の途中（xhttp://）は除く
+        if s[..start].chars().next_back().is_some_and(|c| c.is_alphanumeric()) {
+            i = start + 4;
+            continue;
+        }
+        let mut end = s[start..].find(stop).map_or(s.len(), |e| start + e);
+        // 文末の句読点や閉じかっこ（対応する開きかっこが URL 内に無いもの）は含めない
+        loop {
+            let Some(c) = s[start..end].chars().next_back() else { break };
+            let unbalanced = |open: char, close: char| c == close && s[start..end].matches(open).count() < s[start..end].matches(close).count();
+            if matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' | '_') || unbalanced('(', ')') || unbalanced('[', ']') {
+                end -= c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let scheme_len = if lower[start..].starts_with("https://") { 8 } else { 7 };
+        if end > start + scheme_len {
+            out.push(start..end);
+        }
+        i = end.max(start + scheme_len);
+    }
+    out
+}
+
+/// リンクを押せる文章。リンクが無ければ普通のラベル
+fn link_text(ui: &mut egui::Ui, text: &str) {
+    let links = find_links(text);
+    if links.is_empty() {
+        ui.add(egui::Label::new(text).wrap().halign(egui::Align::Min).selectable(false));
+        return;
+    }
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    // 青い自分の吹き出しの上では、文字色のまま下線だけ付ける
+    let link_color = match ui.visuals().override_text_color {
+        Some(c) => c,
+        None => ui.visuals().hyperlink_color,
+    };
+    let plain = egui::TextFormat::simple(font.clone(), egui::Color32::PLACEHOLDER);
+    let link = egui::TextFormat {
+        font_id: font,
+        color: link_color,
+        underline: egui::Stroke::new(1.0, link_color),
+        ..Default::default()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    let mut last = 0;
+    for r in &links {
+        job.append(&text[last..r.start], 0.0, plain.clone());
+        job.append(&text[r.clone()], 0.0, link.clone());
+        last = r.end;
+    }
+    job.append(&text[last..], 0.0, plain);
+    let (pos, galley, resp) = egui::Label::new(job)
+        .wrap()
+        .halign(egui::Align::Min)
+        .selectable(false)
+        .sense(egui::Sense::click())
+        .layout_in_ui(ui);
+    ui.painter().galley(pos, galley.clone(), ui.visuals().text_color());
+    // ポインタの下の文字を探し、それがリンクの中か調べる
+    let Some(p) = resp.hover_pos() else { return };
+    let rel = p - pos;
+    let mut ci = 0usize;
+    let mut hit = None;
+    for row in &galley.rows {
+        let r = row.rect();
+        if r.y_range().contains(rel.y) {
+            for (gi, g) in row.glyphs.iter().enumerate() {
+                let x0 = row.pos.x + g.pos.x;
+                if (x0..x0 + g.advance_width).contains(&rel.x) {
+                    hit = Some(ci + gi);
+                    break;
+                }
+            }
+            break;
+        }
+        ci += row.glyphs.len() + usize::from(row.ends_with_newline);
+    }
+    let Some(byte) = hit.and_then(|c| text.char_indices().nth(c)).map(|(b, _)| b) else { return };
+    let Some(r) = links.iter().find(|r| r.contains(&byte)) else { return };
+    let url = &text[r.clone()];
+    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    let resp = resp.on_hover_text_at_pointer(url);
+    if resp.clicked() {
+        if let Err(e) = secure::open_link(url) {
+            eprintln!("open link: {e}");
+        }
+    }
+}
+
 fn rich_body(ui: &mut egui::Ui, body: &str, emotes: &[(String, String)], cx: &mut MsgCx) {
     if emotes.is_empty() {
-        ui.add(egui::Label::new(body).wrap().halign(egui::Align::Min).selectable(false));
+        link_text(ui, body);
         return;
     }
     let segs = emoji::split_body(body, emotes);
@@ -3438,9 +3934,7 @@ fn rich_body(ui: &mut egui::Ui, body: &str, emotes: &[(String, String)], cx: &mu
         ui.spacing_mut().item_spacing.x = 1.0;
         for seg in segs {
             match seg {
-                emoji::Seg::Text(t) => {
-                    ui.add(egui::Label::new(t).wrap().selectable(false));
-                }
+                emoji::Seg::Text(t) => link_text(ui, t),
                 emoji::Seg::Emote { alt, url } => match emote_img(url, size, cx.emote_imgs, cx.cmds) {
                     Some(img) => {
                         ui.add(img).on_hover_text(alt);
@@ -3769,8 +4263,28 @@ impl eframe::App for App {
         for uri in self.forget_uris.drain(..) {
             ui.ctx().forget_image(&uri);
         }
+        self.focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
         while let Ok(ev) = self.ev_rx.try_recv() {
             self.handle(ev);
+        }
+        // 開いているルームを見ているあいだに届いた分は既読にする
+        if self.focused && !self.locked && self.screen == Screen::Main {
+            if let Some(r) = self.selected.clone() {
+                if self.unread.contains_key(&r) {
+                    self.mark_room_read(&r);
+                }
+            }
+        }
+        backend::set_attention(backend::Attention {
+            focused: self.focused,
+            room: self.selected.clone(),
+            locked: self.locked || self.screen != Screen::Main,
+            enabled: self.settings.notifications && !self.decoy,
+            preview: self.settings.notify_preview,
+        });
+        if std::mem::take(&mut self.raise_window) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         i18n::set_language(self.settings.language);
         let look = (self.settings.theme, (self.settings.opacity * 100.0) as u32);
@@ -3801,5 +4315,24 @@ impl eframe::App for App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::find_links;
+
+    fn urls(s: &str) -> Vec<&str> {
+        find_links(s).into_iter().map(|r| &s[r]).collect()
+    }
+
+    #[test]
+    fn finds_links() {
+        assert_eq!(urls("see https://example.com/a?b=1."), ["https://example.com/a?b=1"]);
+        assert_eq!(urls("(http://example.com/x)"), ["http://example.com/x"]);
+        assert_eq!(urls("https://en.wikipedia.org/wiki/Foo_(bar)"), ["https://en.wikipedia.org/wiki/Foo_(bar)"]);
+        assert_eq!(urls("ここ https://example.comです。"), ["https://example.com"]);
+        assert_eq!(urls("HTTPS://EXAMPLE.COM and http://a.b"), ["HTTPS://EXAMPLE.COM", "http://a.b"]);
+        assert!(urls("xhttps://evil.com https:// file:///etc/passwd").is_empty());
     }
 }

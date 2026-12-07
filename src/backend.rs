@@ -112,6 +112,8 @@ pub enum Cmd {
     RestoreBackup { key: Zeroizing<String> },
     /// Element などで書き出した鍵ファイルを読み込む
     ImportKeysFile { passphrase: Zeroizing<String> },
+    /// 部屋の鍵をパスフレーズで暗号化したファイルに書き出す
+    ExportKeysFile { passphrase: Zeroizing<String> },
     /// 自動ロック／手動ロックからの解除（パスフレーズの確認）
     CheckLock { passphrase: Zeroizing<String> },
     /// 回復キーを作り、鍵のバックアップを始める
@@ -144,6 +146,23 @@ pub enum Cmd {
     /// 保存ダイアログを出してダウンロード
     SaveMedia { media: Media },
     LoadHistory { room: OwnedRoomId, from: Option<String> },
+    /// ルームをここまで読んだ（端末内だけに保存し、サーバーには送らない）
+    MarkRead { room: OwnedRoomId, ts: u64 },
+    SetDisplayName { name: String },
+    /// 画像を選んでアイコンにする
+    PickAvatar,
+    RemoveAvatar,
+    /// 登録済みのメールアドレス・電話番号を読む
+    ListThreePids,
+    AddEmail { email: String },
+    /// country は ISO 3166 の 2 文字（JP など）
+    AddPhone { country: String, number: String },
+    /// SMS で届いた確認コード
+    SubmitPhoneCode { code: String },
+    /// 確認が済んだアドレスをアカウントに加える（サーバーがパスワードを求めたら password を付けて再送）
+    FinishThreePid { password: Option<Zeroizing<String>> },
+    CancelThreePid,
+    RemoveThreePid { medium: String, address: String },
     VerifySelf,
     AcceptRequest,
     SasConfirm,
@@ -200,6 +219,8 @@ pub struct DeviceRow {
     /// クロス署名で検証済みか（不明なら None）
     pub verified: Option<bool>,
     pub current: bool,
+    /// 端末の署名鍵（Ed25519 公開鍵、base64）。手動で検証するときに見比べる
+    pub key: Option<String>,
 }
 
 #[derive(Clone)]
@@ -280,6 +301,55 @@ pub struct Alert {
     pub severe: bool,
 }
 
+/// 登録済みのメールアドレス・電話番号
+#[derive(Clone)]
+pub struct ThreePid {
+    /// "email" か "msisdn"
+    pub medium: String,
+    pub address: String,
+}
+
+/// メールアドレス・電話番号を加える手順の今の段階
+pub enum ThreePidStep {
+    /// 確認メールを送った（宛先）
+    EmailSent(String),
+    /// SMS を送った（宛先）
+    CodeSent(String),
+    NeedsPassword,
+    Done,
+}
+
+/// 端末内に保存する既読位置（サーバーには送らない）
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
+pub struct ReadMarkers {
+    /// 初めて使った時刻。既読位置の無いルームはこれより新しいものを未読にする
+    pub default: u64,
+    pub rooms: std::collections::HashMap<OwnedRoomId, u64>,
+}
+
+/// 通知を出すかの判断に使う、画面の今の状態（UI が毎フレーム書き込む）
+#[derive(Clone, PartialEq)]
+pub struct Attention {
+    pub focused: bool,
+    pub room: Option<OwnedRoomId>,
+    pub locked: bool,
+    pub enabled: bool,
+    pub preview: bool,
+}
+
+static ATTENTION: std::sync::Mutex<Attention> =
+    std::sync::Mutex::new(Attention { focused: false, room: None, locked: false, enabled: false, preview: false });
+/// 通知済みのイベント（同じものを二度通知しない）
+static NOTIFIED: std::sync::Mutex<std::collections::VecDeque<OwnedEventId>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+pub fn set_attention(a: Attention) {
+    let mut g = ATTENTION.lock().unwrap();
+    if *g != a {
+        *g = a;
+    }
+}
+
 pub struct RoomEntry {
     pub id: OwnedRoomId,
     pub name: String,
@@ -345,6 +415,12 @@ pub enum Ev {
     /// cached: ローカルのイベントキャッシュから出した仮の表示（end は使わない）
     History { room: OwnedRoomId, msgs: Vec<Msg>, end: Option<String>, cached: bool },
     Verify(VerifyUi),
+    ReadMarkers(ReadMarkers),
+    /// 通知が押された：そのルームを開く
+    OpenRoom(OwnedRoomId),
+    /// manage_url があるときは、サーバーのアカウントページでしか変更できない
+    ThreePids { list: Vec<ThreePid>, manage_url: Option<String> },
+    ThreePidStep(ThreePidStep),
     /// プレビュー画像のバイト列（None は取得失敗／プレビュー無し）
     Preview { event_id: OwnedEventId, bytes: Option<Arc<[u8]>> },
     /// 絵文字パック。room が None なら自分のパック（と全ルーム用）が変わった
@@ -374,6 +450,14 @@ impl Ui {
         }
         let _ = self.tx.send(ev);
         self.ctx.request_repaint();
+    }
+
+    /// 画面に出しているアカウントのものか
+    fn shown(&self) -> bool {
+        match &self.tag {
+            Some(tag) => self.active.read().unwrap().as_deref() == Some(&**tag),
+            None => true,
+        }
     }
 
     fn tagged(&self, dir: &str) -> Ui {
@@ -700,6 +784,7 @@ async fn switch_to(dir: &str, sessions: &mut Sessions, ui: &Ui, vs: &SharedVault
     let tui = s.ui.clone();
     ui.send(Ev::LoggedIn { user_id: c.user_id().map(|u| u.to_string()).unwrap_or_default() });
     ui.send(Ev::SyncMode(s.sync_mode.clone()));
+    tui.send(Ev::ReadMarkers(load_markers(&c).await));
     send_rooms(&c, &tui).await;
     send_own_device(&c, &tui).await;
     send_security(ui, vs).await;
@@ -854,6 +939,8 @@ pub async fn run(
         }
     }
 
+    // メールアドレス・電話番号の確認中のもの
+    let mut pending_3pid: Option<PendingThreePid> = None;
     loop {
         let cmd = tokio::select! {
             c = cmd_rx.recv() => match c {
@@ -1360,6 +1447,34 @@ pub async fn run(
                         }
                     });
                 }
+                Cmd::ExportKeysFile { passphrase } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let ui = ui.clone();
+                    tokio::spawn(async move {
+                        let Some(file) = rfd::AsyncFileDialog::new()
+                            .set_title(t("Export room keys"))
+                            .set_file_name("ginzo-keys.txt")
+                            .save_file()
+                            .await
+                        else {
+                            return;
+                        };
+                        let path = file.path().to_path_buf();
+                        ui.send(Ev::Status(t("Exporting keys…").into()));
+                        match c.encryption().export_room_keys(path.clone(), &passphrase, |_| true).await {
+                            Ok(()) => {
+                                // 中身は暗号化済みだが、念のため自分だけが読めるようにする
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::PermissionsExt;
+                                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                                }
+                                ui.send(Ev::Status(i18n::tf("Keys exported to {}", &[&path.display()])));
+                            }
+                            Err(e) => ui.send(Ev::Status(i18n::tf("Error: could not export keys: {}", &[&e]))),
+                        }
+                    });
+                }
                 Cmd::SetSettings(new) => {
                     if new.low_metadata != settings.low_metadata {
                         if let Some(c) = &client {
@@ -1484,6 +1599,83 @@ pub async fn run(
                         let (name, avatar) = fetch_profile(&c, &room, &user).await;
                         ui.send(Ev::Profile { user, name, avatar });
                     });
+                }
+                Cmd::MarkRead { room, ts } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    mark_read(&c, room, ts).await;
+                }
+                Cmd::SetDisplayName { name } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let name = name.trim();
+                    c.account().set_display_name((!name.is_empty()).then_some(name)).await?;
+                    send_own_profile(&c, &ui).await;
+                    ui.send(Ev::Status(t("Display name updated").into()));
+                }
+                Cmd::PickAvatar => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let ui = ui.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = pick_avatar(&c, &ui).await {
+                            ui.send(Ev::Status(error_text(&e.to_string())));
+                        }
+                    });
+                }
+                Cmd::RemoveAvatar => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    c.account().set_avatar_url(None).await?;
+                    send_own_profile(&c, &ui).await;
+                    ui.send(Ev::Status(t("Profile picture removed").into()));
+                }
+                Cmd::ListThreePids => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    send_threepids(&c, &ui).await?;
+                }
+                Cmd::AddEmail { email } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    pending_3pid = Some(add_email(&c, &ui, &email).await?);
+                }
+                Cmd::AddPhone { country, number } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    pending_3pid = Some(add_phone(&c, &ui, &country, &number).await?);
+                }
+                Cmd::SubmitPhoneCode { code } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let p = pending_3pid.as_mut().ok_or(anyhow::anyhow!(t("No phone number is waiting for a code")))?;
+                    submit_phone_code(p, &code, &settings).await?;
+                    if finish_threepid(&c, p, None).await? {
+                        pending_3pid = None;
+                        ui.send(Ev::ThreePidStep(ThreePidStep::Done));
+                        send_threepids(&c, &ui).await?;
+                    } else {
+                        ui.send(Ev::ThreePidStep(ThreePidStep::NeedsPassword));
+                    }
+                }
+                Cmd::FinishThreePid { password } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let p = pending_3pid.as_mut().ok_or(anyhow::anyhow!(t("Nothing is waiting to be confirmed")))?;
+                    let asked = password.is_some();
+                    match finish_threepid(&c, p, password).await {
+                        Ok(true) => {
+                            pending_3pid = None;
+                            ui.send(Ev::ThreePidStep(ThreePidStep::Done));
+                            send_threepids(&c, &ui).await?;
+                        }
+                        Ok(false) => ui.send(Ev::ThreePidStep(ThreePidStep::NeedsPassword)),
+                        Err(e) => {
+                            if asked {
+                                ui.send(Ev::ThreePidStep(ThreePidStep::NeedsPassword));
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                Cmd::CancelThreePid => pending_3pid = None,
+                Cmd::RemoveThreePid { medium, address } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let medium = matrix_sdk::ruma::thirdparty::Medium::from(medium.as_str());
+                    c.account().delete_3pid(&address, medium, None).await?;
+                    send_threepids(&c, &ui).await?;
+                    ui.send(Ev::Status(i18n::tf("Removed {}", &[&address])));
                 }
                 Cmd::FetchRoomAvatar { room } => {
                     let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
@@ -1831,6 +2023,7 @@ async fn send_devices(c: &Client, ui: &Ui) -> anyhow::Result<()> {
         .into_iter()
         .map(|d| DeviceRow {
             verified: crypto.as_ref().and_then(|u| u.get(&d.device_id)).map(|x| x.is_cross_signed_by_owner()),
+            key: crypto.as_ref().and_then(|u| u.get(&d.device_id)).and_then(|x| x.ed25519_key()).map(|k| k.to_base64()),
             current: own.as_ref() == Some(&d.device_id),
             name: d.display_name,
             last_seen: d.last_seen_ts.map(|t| u64::from(t.0)),
@@ -2113,6 +2306,9 @@ async fn start(
     ui.send(Ev::LoggedIn {
         user_id: c.user_id().map(|u| u.to_string()).unwrap_or_default(),
     });
+    ui.send(Ev::ReadMarkers(load_markers(c).await));
+    // これより前のメッセージ（起動時の同期で届く分）は通知しない
+    let since = now_ms().saturating_sub(5000);
 
     // メッセージ受信（ルーム内の検証リクエストもここに来る）
     {
@@ -2135,16 +2331,17 @@ async fn start(
                             incoming_request(req, ui.clone(), verify).await;
                         }
                     }
-                    ui.send(Ev::Message {
-                        room: room.room_id().to_owned(),
-                        msg: msg_of(
-                            ev.event_id.clone(),
-                            ev.sender.clone(),
-                            u64::from(ev.origin_server_ts.0),
-                            &ev.content,
-                            trust_of(enc.as_ref()),
-                        ),
-                    });
+                    let msg = msg_of(
+                        ev.event_id.clone(),
+                        ev.sender.clone(),
+                        u64::from(ev.origin_server_ts.0),
+                        &ev.content,
+                        trust_of(enc.as_ref()),
+                    );
+                    if !matches!(ev.content.msgtype, MessageType::VerificationRequest(_)) {
+                        notify_message(&client, &room, &ui, since, &msg).await;
+                    }
+                    ui.send(Ev::Message { room: room.room_id().to_owned(), msg });
                 }
             },
         );
@@ -2183,6 +2380,7 @@ async fn start(
         c.add_event_handler(
             move |ev: matrix_sdk::ruma::events::sticker::OriginalSyncStickerEvent,
                   room: Room,
+                  client: Client,
                   enc: Option<EncryptionInfo>| {
                 let ui = ui.clone();
                 async move {
@@ -2193,6 +2391,7 @@ async fn start(
                         &ev.content,
                         trust_of(enc.as_ref()),
                     );
+                    notify_message(&client, &room, &ui, since, &m).await;
                     ui.send(Ev::Message { room: room.room_id().to_owned(), msg: m });
                 }
             },
@@ -2203,7 +2402,7 @@ async fn start(
     {
         let ui = ui.clone();
         c.add_event_handler(
-            move |ev: matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent, room: Room| {
+            move |ev: matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent, room: Room, client: Client| {
                 let ui = ui.clone();
                 async move {
                     let m = Msg::new(
@@ -2213,6 +2412,7 @@ async fn start(
                         UTD.into(),
                         Trust::Plain,
                     );
+                    notify_message(&client, &room, &ui, since, &m).await;
                     ui.send(Ev::Message { room: room.room_id().to_owned(), msg: m });
                 }
             },
@@ -3133,4 +3333,305 @@ async fn track_sas(sas: SasVerification, ui: Ui, verify: VerifyState) {
         }
     }
     *verify.sas.lock().await = None;
+}
+
+// ---------------------------------------------------------------------------
+// 未読と通知
+// ---------------------------------------------------------------------------
+
+const READ_KEY: &[u8] = b"ginzo.read_markers";
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 既読位置は暗号化された端末内のストアに置く（既読通知はサーバーに送らないため）
+async fn load_markers(c: &Client) -> ReadMarkers {
+    let mut m: ReadMarkers = match c.state_store().get_custom_value(READ_KEY).await {
+        Ok(Some(b)) => serde_json::from_slice(&b).unwrap_or_default(),
+        _ => ReadMarkers::default(),
+    };
+    if m.default == 0 {
+        m.default = now_ms();
+        save_markers(c, &m).await;
+    }
+    m
+}
+
+async fn save_markers(c: &Client, m: &ReadMarkers) {
+    if let Ok(b) = serde_json::to_vec(m) {
+        let _ = c.state_store().set_custom_value_no_read(READ_KEY, b).await;
+    }
+}
+
+async fn mark_read(c: &Client, room: OwnedRoomId, ts: u64) {
+    let mut m = load_markers(c).await;
+    let e = m.rooms.entry(room).or_insert(0);
+    if ts > *e {
+        *e = ts;
+        save_markers(c, &m).await;
+    }
+}
+
+/// 通知の本文に入れる文字（通知サーバーが解釈する簡単な HTML を無効にする）
+fn notify_escape(s: &str) -> String {
+    let s: String = s.chars().filter(|c| !c.is_control() || *c == '\n').take(200).collect();
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// 新着メッセージをデスクトップ通知で知らせる。since より古いもの（起動時の同期で届く分）は通知しない
+async fn notify_message(c: &Client, room: &Room, ui: &Ui, since: u64, m: &Msg) {
+    use matrix_sdk::notification_settings::RoomNotificationMode;
+    if m.ts < since || m.edit_of.is_some() || m.reaction.is_some() || m.redacts.is_some() || m.deleted {
+        return;
+    }
+    if c.user_id() == Some(&*m.sender_id) || !ui.shown() {
+        return;
+    }
+    let att = ATTENTION.lock().unwrap().clone();
+    if !att.enabled || (att.focused && !att.locked && att.room.as_deref() == Some(room.room_id())) {
+        return;
+    }
+    {
+        let mut seen = NOTIFIED.lock().unwrap();
+        if seen.contains(&m.event_id) {
+            return;
+        }
+        if seen.len() >= 256 {
+            seen.pop_front();
+        }
+        seen.push_back(m.event_id.clone());
+    }
+    let me = room.get_member_no_sync(c.user_id().unwrap_or(&m.sender_id)).await.ok().flatten();
+    match room.notification_mode().await {
+        Some(RoomNotificationMode::Mute) => return,
+        Some(RoomNotificationMode::MentionsAndKeywordsOnly) => {
+            // 自分の ID か表示名が本文にあるときだけ
+            let body = m.body.to_lowercase();
+            let mentioned = c.user_id().is_some_and(|u| body.contains(&u.as_str().to_lowercase()))
+                || me.as_ref().is_some_and(|me| body.contains(&me.name().to_lowercase()));
+            if !mentioned {
+                return;
+            }
+        }
+        _ => {}
+    }
+    ui.ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+    let (summary, body) = if att.preview && !att.locked {
+        let room_name = room.cached_display_name().map(|n| n.to_string()).unwrap_or_else(|| room.room_id().to_string());
+        let who = match room.get_member_no_sync(&m.sender_id).await {
+            Ok(Some(mem)) => mem.name().to_owned(),
+            _ => m.sender_id.localpart().to_owned(),
+        };
+        let text = if m.body == UTD || m.body == UTD_UNTRUSTED {
+            t("Encrypted message").to_owned()
+        } else if m.sticker {
+            t("Sticker").to_owned()
+        } else if m.media.is_some() {
+            t("Sent a file").to_owned()
+        } else {
+            m.body.clone()
+        };
+        (room_name, notify_escape(&format!("{who}: {text}")))
+    } else {
+        (APP_NAME.to_owned(), t("New message").to_owned())
+    };
+    let ui = ui.clone();
+    let room_id = room.room_id().to_owned();
+    tokio::spawn(async move {
+        let mut n = notify_rust::Notification::new();
+        n.appname(APP_NAME)
+            .summary(&summary)
+            .body(&body)
+            .icon("ginzo")
+            .hint(notify_rust::Hint::DesktopEntry("ginzo".into()))
+            .hint(notify_rust::Hint::Category("im.received".into()))
+            .action("default", t("Open"));
+        if let Ok(h) = n.show_async().await {
+            h.wait_for_action_async(|r| {
+                if matches!(r, notify_rust::NotificationResponse::Default) {
+                    ui.send(Ev::OpenRoom(room_id.clone()));
+                }
+            })
+            .await;
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// プロフィール（アイコン・表示名・メールアドレス・電話番号）
+// ---------------------------------------------------------------------------
+
+/// メールアドレス・電話番号の確認中の状態
+pub(crate) struct PendingThreePid {
+    secret: matrix_sdk::ruma::OwnedClientSecret,
+    sid: matrix_sdk::ruma::OwnedSessionId,
+    /// 電話番号の確認コードを送る先（サーバーが返したもの）
+    submit_url: Option<String>,
+    uiaa_session: Option<String>,
+}
+
+async fn send_own_profile(c: &Client, ui: &Ui) {
+    let acc = c.account();
+    let name = acc.get_display_name().await.ok().flatten();
+    let avatar = small_image(acc.get_avatar(avatar_format()).await.ok().flatten());
+    ui.send(Ev::OwnProfile { name, avatar });
+}
+
+/// アイコンにする画像を選び、位置情報などを除いてから送る
+async fn pick_avatar(c: &Client, ui: &Ui) -> anyhow::Result<()> {
+    let Some(f) = rfd::AsyncFileDialog::new()
+        .set_title(t("Choose a profile picture"))
+        .add_filter(t("Images"), &["png", "jpg", "jpeg", "gif", "webp"])
+        .pick_file()
+        .await
+    else {
+        return Ok(());
+    };
+    let data = tokio::fs::read(f.path()).await?;
+    if data.len() > 10 << 20 {
+        anyhow::bail!(t("The image is too large (max 10 MB)"));
+    }
+    if !secure::preview_ok(&data) {
+        anyhow::bail!(t("This file is not a supported image"));
+    }
+    let mime: mime::Mime = infer::get(&data)
+        .map(|t| t.mime_type())
+        .unwrap_or("application/octet-stream")
+        .parse()?;
+    let data = match secure::strip_metadata(&data)? {
+        secure::Stripped::Done(d) => d,
+        secure::Stripped::Unsupported => data,
+    };
+    ui.send(Ev::Status(t("Uploading profile picture…").into()));
+    c.account().upload_avatar(&mime, data).await?;
+    send_own_profile(c, ui).await;
+    ui.send(Ev::Status(t("Profile picture updated").into()));
+    Ok(())
+}
+
+/// 認証を OAuth（MAS）に任せているサーバーは、メール・電話番号をアカウントページで管理する。
+/// パスワードでサインインしたアカウントでも同じ（matrix.org など。クライアント用の API は 404 になる）
+async fn manage_url(c: &Client) -> Option<String> {
+    c.oauth()
+        .server_metadata()
+        .await
+        .ok()
+        .and_then(|m| m.account_management_uri)
+        .filter(|u| u.scheme() == "https")
+        .map(|u| u.to_string())
+}
+
+async fn send_threepids(c: &Client, ui: &Ui) -> anyhow::Result<()> {
+    let manage = manage_url(c).await;
+    let list = c
+        .account()
+        .get_3pids()
+        .await?
+        .threepids
+        .into_iter()
+        .map(|p| ThreePid { medium: p.medium.to_string(), address: p.address })
+        .collect();
+    ui.send(Ev::ThreePids { list, manage_url: manage });
+    Ok(())
+}
+
+/// サーバーがこの API を持たないときのエラーを分かりやすくする
+fn unsupported(e: matrix_sdk::Error) -> anyhow::Error {
+    let s = e.to_string();
+    if s.contains("M_UNRECOGNIZED") || s.contains("404") {
+        anyhow::anyhow!(t("This server doesn't let apps change email addresses or phone numbers. Use your server's account page."))
+    } else {
+        e.into()
+    }
+}
+
+fn client_secret() -> anyhow::Result<matrix_sdk::ruma::OwnedClientSecret> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Ok(matrix_sdk::ruma::ClientSecret::parse(hex)?)
+}
+
+async fn add_email(c: &Client, ui: &Ui, email: &str) -> anyhow::Result<PendingThreePid> {
+    let email = email.trim();
+    if !email.contains('@') || email.chars().any(char::is_whitespace) {
+        anyhow::bail!(t("Enter a valid email address"));
+    }
+    let secret = client_secret()?;
+    let r = c.account().request_3pid_email_token(&secret, email, UInt::from(1u32)).await.map_err(unsupported)?;
+    ui.send(Ev::ThreePidStep(ThreePidStep::EmailSent(email.to_owned())));
+    Ok(PendingThreePid { secret, sid: r.sid, submit_url: None, uiaa_session: None })
+}
+
+async fn add_phone(c: &Client, ui: &Ui, country: &str, number: &str) -> anyhow::Result<PendingThreePid> {
+    let country = country.trim().to_uppercase();
+    let number: String = number.chars().filter(|ch| ch.is_ascii_digit() || *ch == '+').collect();
+    if country.len() != 2 || number.len() < 4 {
+        anyhow::bail!(t("Enter a country code (like JP) and a phone number"));
+    }
+    let secret = client_secret()?;
+    let r = c.account().request_3pid_msisdn_token(&secret, &country, &number, UInt::from(1u32)).await.map_err(unsupported)?;
+    let Some(url) = r.submit_url.filter(|u| u.starts_with("https://")) else {
+        anyhow::bail!(t("This server can't check phone numbers by SMS code"));
+    };
+    ui.send(Ev::ThreePidStep(ThreePidStep::CodeSent(number)));
+    Ok(PendingThreePid { secret, sid: r.sid, submit_url: Some(url), uiaa_session: None })
+}
+
+/// SMS のコードをサーバーが指定した URL へ送る
+async fn submit_phone_code(p: &PendingThreePid, code: &str, settings: &Settings) -> anyhow::Result<()> {
+    let url = p.submit_url.as_deref().ok_or(anyhow::anyhow!(t("No phone number is waiting for a code")))?;
+    let ua = if settings.low_metadata { GENERIC_NAME.to_owned() } else { format!("{APP_NAME}/{}", env!("CARGO_PKG_VERSION")) };
+    let http = net::http_client(settings.strict_pq, &ua)?;
+    let body = serde_json::json!({ "sid": p.sid.as_str(), "client_secret": p.secret.as_str(), "token": code.trim() });
+    let r = http
+        .post(url)
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_vec(&body)?)
+        .send()
+        .await?;
+    let v: serde_json::Value = serde_json::from_slice(&r.bytes().await?).unwrap_or_default();
+    if v.get("success").and_then(|s| s.as_bool()) != Some(true) {
+        anyhow::bail!(t("The code was not accepted"));
+    }
+    Ok(())
+}
+
+/// 確認が済んだアドレスをアカウントに加える。Ok(true) で完了、Ok(false) はパスワード待ち
+async fn finish_threepid(c: &Client, p: &mut PendingThreePid, password: Option<Zeroizing<String>>) -> anyhow::Result<bool> {
+    use matrix_sdk::ruma::api::client::uiaa;
+    let auth = match password {
+        Some(pw) => {
+            let me = c.user_id().ok_or(anyhow::anyhow!("Unknown user_id"))?.to_string();
+            let mut a = uiaa::Password::new(uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(me)), pw.to_string());
+            a.session = p.uiaa_session.clone();
+            Some(uiaa::AuthData::Password(a))
+        }
+        None => None,
+    };
+    let had_auth = auth.is_some();
+    match c.account().add_3pid(&p.secret, &p.sid, auth).await {
+        Ok(_) => Ok(true),
+        Err(e) => match e.as_uiaa_response() {
+            Some(info) => {
+                if had_auth && info.auth_error.is_some() {
+                    p.uiaa_session = info.session.clone();
+                    anyhow::bail!(t("wrong password"));
+                }
+                p.uiaa_session = info.session.clone();
+                Ok(false)
+            }
+            None => {
+                let s = e.to_string();
+                if s.contains("M_THREEPID_AUTH_FAILED") || s.contains("not been validated") {
+                    anyhow::bail!(t("Not confirmed yet. Open the link in the email first."));
+                }
+                Err(e.into())
+            }
+        },
+    }
 }

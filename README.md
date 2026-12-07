@@ -30,6 +30,13 @@ Linux only for now. The interface is available in English and Japanese.
   no original file names, randomized send delay
 - Images, video and files (EXIF/XMP removed before sending), replies, edits, deletion
 - **Reactions** and **custom emoji / stickers (MSC2545 image packs)**
+- **Desktop notifications** for new messages while the app is running (content can be hidden; always hidden while locked)
+- **Unread counts** next to room names. What you've read is remembered only on this device; no read receipts are sent
+- Clickable `http(s)` links in messages
+- **Account settings**: profile picture, display name, email addresses and phone numbers
+  (on servers that delegate accounts to OAuth/MAS, such as matrix.org, the server's account page is opened instead)
+- **Encryption details**: this device's session ID and session key (fingerprint) for manual verification,
+  and export of room keys to a passphrase-protected file (Element-compatible)
 - Spaces, room creation, command palette (Ctrl+K), light/dark themes, translucent window
 
 ## Download
@@ -42,8 +49,8 @@ A prebuilt binary for x86_64 Linux is on the [Releases page](https://github.com/
 - Check the download with the `.sha256` file: `sha256sum -c ginzo-*.tar.gz.sha256`
 
 ```sh
-tar xzf ginzo-0.1.0-x86_64-linux.tar.gz
-cd ginzo-0.1.0-x86_64-linux
+tar xzf ginzo-0.2.0-x86_64-linux.tar.gz
+cd ginzo-0.2.0-x86_64-linux
 ./ginzo
 # optional: add it to your application menu
 install -Dm755 ginzo ~/.local/bin/ginzo
@@ -83,6 +90,8 @@ To look at the interface without a server or any local data: `GINZO_DEMO=1 cargo
 
 - Click a message to react or reply; right-click for copy, edit and delete
 - Settings → Emoji: add your own emoji and stickers; type `:shortcode:` in a message to use them
+- Settings → Account: profile picture, display name, email and phone; Settings → Notifications: desktop notifications
+- Settings → Security → Export room keys; Settings → Devices: session ID and session key
 - Settings → Appearance → Language: English / 日本語
 - Commands: `/me`, `/join #room:server`, `/leave`, `/file`, `/verify`, `/lowmeta on|off`, `/help`
 

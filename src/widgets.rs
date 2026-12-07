@@ -191,6 +191,7 @@ pub fn list_row(
     name: &str,
     img: Option<&Arc<[u8]>>,
     badge: &str,
+    unread: usize,
 ) -> egui::Response {
     let h = 40.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
@@ -204,6 +205,18 @@ pub fn list_row(
     let inner = rect.shrink2(vec2(6.0, 4.0));
     // 右端の印の場所を先に確保し、名前はその手前で省略表示する
     let badge_w = if badge.is_empty() { 0.0 } else { 22.0 };
+    // 未読数の丸（名前と印のあいだ）
+    let count = match unread {
+        0 => None,
+        1..=99 => Some(unread.to_string()),
+        _ => Some("99+".to_owned()),
+    };
+    let pill_font = FontId::proportional(11.0);
+    let pill_w = count.as_ref().map_or(0.0, |c| {
+        let w = ui.painter().layout_no_wrap(c.clone(), pill_font.clone(), Color32::WHITE).size().x;
+        (w + 10.0).max(18.0)
+    });
+    let badge_w = badge_w + if pill_w > 0.0 { pill_w + 4.0 } else { 0.0 };
     let av = egui::Rect::from_min_size(egui::pos2(inner.left(), inner.center().y - 15.0), vec2(30.0, 30.0));
     paint_avatar(ui, av, key, name, img, 15.0);
     let text_rect = egui::Rect::from_min_max(
@@ -213,14 +226,20 @@ pub fn list_row(
     let mut child = ui.new_child(
         egui::UiBuilder::new().max_rect(text_rect).layout(Layout::left_to_right(Align::Center)),
     );
-    child.add(
-        egui::Label::new(RichText::new(name).color(text_color))
-            .selectable(false)
-            .truncate(),
-    );
+    let mut label = RichText::new(name).color(text_color);
+    if count.is_some() {
+        label = label.strong();
+    }
+    child.add(egui::Label::new(label).selectable(false).truncate());
+    if let Some(c) = &count {
+        let right = inner.right() - if badge.is_empty() { 0.0 } else { 22.0 };
+        let pill = egui::Rect::from_min_size(egui::pos2(right - pill_w, inner.center().y - 9.0), vec2(pill_w, 18.0));
+        ui.painter().rect_filled(pill, 9.0, Color32::from_rgb(220, 70, 60));
+        ui.painter().text(pill.center(), egui::Align2::CENTER_CENTER, c, pill_font, Color32::WHITE);
+    }
     if !badge.is_empty() {
         ui.painter().text(
-            egui::pos2(inner.right() - badge_w / 2.0, inner.center().y),
+            egui::pos2(inner.right() - 11.0, inner.center().y),
             egui::Align2::CENTER_CENTER,
             badge,
             FontId::proportional(11.0),

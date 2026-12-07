@@ -78,6 +78,8 @@ impl App {
                     "network" => crate::SettingsTab::Network,
                     "devices" => crate::SettingsTab::Devices,
                     "emoji" => crate::SettingsTab::Emoji,
+                    "account" => crate::SettingsTab::Account,
+                    "notifications" => crate::SettingsTab::Notifications,
                     _ => crate::SettingsTab::Appearance,
                 };
             }
@@ -121,6 +123,7 @@ impl App {
                     ip: Some("203.0.113.24".into()),
                     verified: Some(verified),
                     current,
+                    key: Some("3nQpZbXk9Vd2LwYh7RtE5cMa1JfGs8UoKqPi4NxBzCy".into()),
                 };
                 self.devices_requested = true;
                 self.devices = Some(vec![
@@ -136,12 +139,30 @@ impl App {
             if v.contains("ja") {
                 self.settings.language = crate::i18n::Language::Japanese;
             }
+            if v.contains("tab=account") {
+                use crate::backend::ThreePid;
+                self.threepids_requested = true;
+                self.threepids = Some((
+                    vec![ThreePid { medium: "email".into(), address: "you@example.org".into() }],
+                    None,
+                ));
+                if v.contains("emailsent") {
+                    self.tp_step = Some(crate::backend::ThreePidStep::EmailSent("new@example.org".into()));
+                }
+            }
             if v.contains("space") {
                 self.space = Some("!work:example.org".try_into().unwrap());
             }
         }
         for r in &self.rooms {
             self.room_avatars.insert(r.id.clone(), None);
+        }
+        // 未読数の見本
+        for (room, n) in [("!dev:example.org", 3), ("!jp:example.org", 128)] {
+            let u = self.unread.entry(room.try_into().unwrap()).or_default();
+            for i in 0..n {
+                u.insert(format!("$unread{room}{i}").try_into().unwrap(), i);
+            }
         }
         let avatar = png(96, 96, |x, y| [(x * 2) as u8 + 60, 120, (y * 2) as u8 + 60]);
         self.profiles.insert(alice.clone(), Profile { name: Some("Alice".into()), avatar: Some(avatar) });
@@ -171,10 +192,10 @@ impl App {
             msg(&me, day + 48 * min, "Yes, it runs fine now.", Trust::Verified, None),
             msg(&bob, 41 * min, crate::backend::UTD, Trust::Unverified, None),
             msg(&bob, 40 * min, "Good morning everyone", Trust::Unverified, None),
-            msg(&bob, 39 * min, "I pushed the fix for the login screen. It should now remember the homeserver, and the error message is clearer when the password is wrong.", Trust::Unverified, None),
+            msg(&bob, 39 * min, "I pushed the fix for the login screen. It should now remember the homeserver, and the error message is clearer when the password is wrong. Details: https://example.org/pr/42 (see the second commit).", Trust::Unverified, None),
             msg(&alice, 20 * min, "Here's the screenshot from yesterday", Trust::Verified, Some(photo.clone())),
             msg(&me, 18 * min, "Looks great 👍", Trust::Verified, None),
-            msg(&me, 17 * min, "日本語の表示も確認しました。長いメッセージは吹き出しの中で折り返されます。", Trust::Verified, None),
+            msg(&me, 17 * min, "日本語の表示も確認しました。長いメッセージは吹き出しの中で折り返されます。詳しくは https://github.com/gloomydog/ginZO を見てください。", Trust::Verified, None),
             msg(&alice, 5 * min, "This one came from a device she hasn't verified", Trust::Insecure("Sent from a device its owner has not verified".into()), None),
         ];
         let preview = png(400, 260, |x, y| [(x / 2) as u8, (y / 2) as u8 + 40, 180]);

@@ -320,6 +320,16 @@ pub fn open_url(url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// メッセージ中のリンクをブラウザで開く。http と https だけ（file:// などは開かない）
+pub fn open_link(url: &str) -> anyhow::Result<()> {
+    let u = matrix_sdk::reqwest::Url::parse(url)?;
+    if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
+        anyhow::bail!("refusing to open this link");
+    }
+    std::process::Command::new("xdg-open").arg(u.as_str()).spawn()?;
+    Ok(())
+}
+
 /// パス区切りや制御文字を除いた安全なファイル名
 pub fn safe_name(name: &str) -> String {
     let base = Path::new(name)
