@@ -96,6 +96,19 @@ work), apply, then restart ginZO.
 Workaround without changing settings: run ginZO under XWayland with `WAYLAND_DISPLAY= ginzo`
 (needs `XMODIFIERS=@im=fcitx`, which fcitx5 normally sets).
 
+## Memory usage
+
+Measured on Arch Linux, KDE Plasma (Wayland), with the release binary (`cargo build --profile dist`,
+52.8 MiB) in demo mode (`GINZO_DEMO=1`), about 8 seconds after start, using `smem`:
+
+| Measure | Value | Meaning |
+|---------|-------|---------|
+| USS | ~42 MiB | memory used by ginZO alone |
+| PSS | ~61 MiB | USS plus a fair share of shared libraries |
+| RSS | ~192 MiB | everything mapped, including shared libraries and fonts |
+
+With a real account and many rooms, usage grows with the rooms and images you open.
+
 ## Data
 
 Local data is stored in `~/.local/share/ginzo/` (encrypted). Media you open is written to

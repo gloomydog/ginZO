@@ -57,6 +57,17 @@ install -Dm644 ginzo.desktop ~/.local/share/applications/ginzo.desktop
   （ただの「Fcitx 5」では入力できないことがある）
 - 設定を変えずに試すなら XWayland で起動：`WAYLAND_DISPLAY= ginzo`（`XMODIFIERS=@im=fcitx` が必要。通常は fcitx5 が設定済み）
 
+## メモリ使用量
+Arch Linux・KDE Plasma（Wayland）で、配布用ビルド（`cargo build --profile dist`、52.8 MiB）をデモモード（`GINZO_DEMO=1`）で起動し、約 8 秒後に `smem` で測定：
+
+| 指標 | 値 | 意味 |
+|------|----|------|
+| USS | 約 42 MiB | ginZO だけが使うメモリ |
+| PSS | 約 61 MiB | USS に共有ライブラリの按分を足したもの |
+| RSS | 約 192 MiB | 共有ライブラリやフォントも含めた全体 |
+
+実際のアカウントでは、開いたルームや画像の量に応じて増える。
+
 ## 画像・動画の送受信
 - 入力欄左の 📎 ボタン、またはファイルをウィンドウにドロップすると選択中のルームへ送信
 - 受信した画像はタイムラインにプレビュー表示。クリック／Open で既定のアプリで開く
