@@ -1060,11 +1060,15 @@ impl App {
                     v.ingest(vec![msg], false);
                 }
             }
-            Ev::History { room, msgs, end } => {
+            Ev::History { room, msgs, end, cached } => {
                 let v = self.views.entry(room).or_default();
                 v.ingest(msgs, true);
-                v.at_start = end.is_none();
-                v.prev = end;
+                // キャッシュ・サーバー・同期の到着順が前後しても時刻順に並べる
+                v.msgs.sort_by_key(|m| m.ts);
+                if !cached {
+                    v.at_start = end.is_none();
+                    v.prev = end;
+                }
             }
             Ev::Verify(s) => self.verify = Some(s),
             Ev::Preview { event_id, bytes } => {

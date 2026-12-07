@@ -35,6 +35,10 @@ jobs:
 
   audit:
     runs-on: ubuntu-latest
+    # audit-check は結果をチェックランとして書き込むので checks: write が要る
+    permissions:
+      contents: read
+      checks: write
     steps:
       - uses: actions/checkout@v4
       - uses: rustsec/audit-check@v2

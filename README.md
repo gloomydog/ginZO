@@ -36,7 +36,7 @@ Requirements: Rust 1.96 or newer, and
 | Arch          | `base-devel pkgconf sqlite libxkbcommon noto-fonts-cjk` |
 
 ```sh
-git clone https://github.com/gloomydog/ginzo.git
+git clone https://github.com/gloomydog/ginZO.git
 cd ginzo
 cargo run --release
 ```

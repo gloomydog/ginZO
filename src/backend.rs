@@ -55,7 +55,7 @@ const GENERIC_NAME: &str = "Matrix client";
 const APP_NAME: &str = "ginZO";
 /// OAuth のクライアント登録で送るアプリのページ（サインイン画面に表示される）。
 /// GINZO_CLIENT_URI で上書きできる
-const CLIENT_URI: &str = "https://example.org/ginzo";
+const CLIENT_URI: &str = "https://github.com/gloomydog/ginZO";
 
 /// 復号できなかったメッセージの本文（UI はこれで判定する）
 pub const UTD: &str = "🔒 Unable to decrypt message";
@@ -342,7 +342,8 @@ pub enum Ev {
     Rooms(Vec<RoomEntry>),
     Message { room: OwnedRoomId, msg: Msg },
     /// 古い順。`end` は次にさらに遡るためのトークン
-    History { room: OwnedRoomId, msgs: Vec<Msg>, end: Option<String> },
+    /// cached: ローカルのイベントキャッシュから出した仮の表示（end は使わない）
+    History { room: OwnedRoomId, msgs: Vec<Msg>, end: Option<String>, cached: bool },
     Verify(VerifyUi),
     /// プレビュー画像のバイト列（None は取得失敗／プレビュー無し）
     Preview { event_id: OwnedEventId, bytes: Option<Arc<[u8]>> },
@@ -1523,16 +1524,34 @@ pub async fn run(
                 }
                 Cmd::LoadHistory { room, from } => {
                     let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
-                    if let Some(r) = c.get_room(&room) {
+                    let ui = ui.clone();
+                    // サーバーへの問い合わせで他の操作を待たせないよう、別タスクで読む
+                    tokio::spawn(async move {
+                        let Some(r) = c.get_room(&room) else { return };
+                        // 最初の表示は、同期で保存済みのイベントキャッシュからすぐ出す
+                        if from.is_none()
+                            && let Some(ec) = c.event_cache()
+                            && let Ok((cache, _drop)) = ec.room(&room).await
+                            && let Ok(events) = cache.events().await
+                        {
+                            let msgs: Vec<Msg> = events.iter().filter_map(timeline_to_msg).collect();
+                            if !msgs.is_empty() {
+                                ui.send(Ev::History { room: room.clone(), msgs, end: None, cached: true });
+                            }
+                        }
                         let mut opts = MessagesOptions::backward();
                         opts.from = from;
                         opts.limit = UInt::from(50u32);
-                        let res = r.messages(opts).await?;
-                        let mut msgs: Vec<Msg> =
-                            res.chunk.iter().filter_map(timeline_to_msg).collect();
-                        msgs.reverse();
-                        ui.send(Ev::History { room, msgs, end: res.end });
-                    }
+                        match r.messages(opts).await {
+                            Ok(res) => {
+                                let mut msgs: Vec<Msg> =
+                                    res.chunk.iter().filter_map(timeline_to_msg).collect();
+                                msgs.reverse();
+                                ui.send(Ev::History { room, msgs, end: res.end, cached: false });
+                            }
+                            Err(e) => ui.send(Ev::Status(i18n::tf("Error: {}", &[&e]))),
+                        }
+                    });
                 }
                 Cmd::VerifySelf => {
                     let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;

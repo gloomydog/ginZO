@@ -13,7 +13,7 @@ Matrix 用のデスクトップクライアント（Linux）。エンドツー�
 - Arch: sudo pacman -S base-devel pkgconf sqlite libxkbcommon noto-fonts-cjk
 
 ## 起動
-    git clone https://github.com/gloomydog/ginzo.git
+    git clone https://github.com/gloomydog/ginZO.git
     cd ginzo
     cargo run --release
 
@@ -58,7 +58,7 @@ Matrix 用のデスクトップクライアント（Linux）。エンドツー�
   - ローカルデータは保管庫（vault.json）にまとめ、起動パスフレーズ 1 つで全アカウントを守る
 - 同期：サーバーが対応していれば Simplified Sliding Sync（MSC4186）、無ければ従来の /sync（低メタデータモードでは常に従来方式）
 - Invisible Cryptography（MSC4153）：持ち主が検証していない端末からのメッセージは表示せず、未検証の自分の端末には検証を促す
-- OAuth の登録で送るアプリのページは環境変数 GINZO_CLIENT_URI で変えられる（既定は https://example.org/ginzo）
+- OAuth の登録で送るアプリのページは環境変数 GINZO_CLIENT_URI で変えられる（既定は https://github.com/gloomydog/ginZO）
 
 ## ロック・端末管理
 - 自動ロック：Settings → Security → Auto-lock で時間を選ぶ（Off / 1〜60 分、既定 5 分）。Ctrl+L ですぐロック
