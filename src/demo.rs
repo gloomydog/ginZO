@@ -83,6 +83,8 @@ impl App {
             }
             if v.contains("welcome") {
                 self.screen = Screen::Login;
+                // ログイン前なので同期の表示は出さない
+                self.status.clear();
                 self.keyring = !v.contains("nokeyring");
                 if v.contains("wait") {
                     self.oauth_wait = Some("https://account.example.org/authorize?…".into());

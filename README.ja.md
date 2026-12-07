@@ -6,6 +6,13 @@ Matrix 用のデスクトップクライアント（Linux）。エンドツー�
 
 ![ginZO](assets/icon-256.png)
 
+## スクリーンショット
+
+<p>
+  <img src="assets/screenshots/login.png" alt="サインイン画面" width="49%">
+  <img src="assets/screenshots/chat.png" alt="チャット画面" width="49%">
+</p>
+
 ## 必要なもの
 - Rust (rustup) 1.96以上（rustup update で更新）
 - Debian/Ubuntu: sudo apt install build-essential pkg-config libsqlite3-dev libxkbcommon-dev fonts-noto-cjk

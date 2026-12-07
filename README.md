@@ -8,6 +8,13 @@ Linux only for now. The interface is available in English and Japanese.
 
 ![ginZO](assets/icon-256.png)
 
+## Screenshots
+
+<p>
+  <img src="assets/screenshots/login.png" alt="Sign-in" width="49%">
+  <img src="assets/screenshots/chat.png" alt="Chat" width="49%">
+</p>
+
 ## Features
 
 - **End-to-end encryption** with device verification (emoji SAS), key backup and recovery keys
