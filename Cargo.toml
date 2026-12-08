@@ -22,7 +22,7 @@ chrono = "0.4.45"
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "system_fonts", "wayland", "x11", "accesskit", "clipboard"] }
 egui_extras = { version = "0.38", features = ["image"] }
 futures-util = "0.3.34"
-getrandom = "0.3"
+getrandom = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 img-parts = "0.4.2"
 infer = "0.22.0"
