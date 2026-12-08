@@ -4,6 +4,8 @@ mod backend;
 mod demo;
 mod emoji;
 mod i18n;
+mod markdown;
+mod richtext;
 mod net;
 mod sandbox;
 mod screenlock;
@@ -16,7 +18,7 @@ use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
 
 use i18n::{t, tf};
-use backend::{Alert, AlertKind, Cmd, Ev, MediaKind, Msg, Reaction, RoomEntry, Trust, VerifyUi};
+use backend::{Alert, AlertKind, Cmd, Ev, InviteEntry, MediaKind, Member, Msg, Reaction, RoomEntry, Trust, VerifyUi};
 use emoji::{Emote, Pack, PackSource};
 use net::{Settings, Theme};
 use eframe::egui::{self, FontData, FontFamily};
@@ -120,7 +122,49 @@ fn language_picker(ui: &mut egui::Ui, lang: &mut i18n::Language) -> bool {
 }
 
 /// egui の標準フォントには日本語が無いので、システムの CJK フォントを読み込む
+/// 太字のフォント（FontFamily::Name("bold")）を読み込めたか
+static BOLD_FONT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// システムのフォントファイルを割り当てて使う（使う字形のページだけがメモリに載る）
+fn map_font(path: &str) -> Option<&'static [u8]> {
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: システムのフォントファイルは実行中に書き換えられない前提。
+    let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    Some(&Box::leak(Box::new(map))[..])
+}
+
+/// 書式付きメッセージの太字用。英字の太字と CJK の太字を "bold" の系列に入れる
+fn load_bold_font(ctx: &egui::Context) {
+    const LATIN: &[&str] = &[
+        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/google-noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+    ];
+    const CJK: &[&str] = &[
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJKjp-Bold.otf",
+    ];
+    let mut any = false;
+    for (name, list) in [("bold-latin", LATIN), ("bold-cjk", CJK)] {
+        if let Some(bytes) = list.iter().find_map(|p| map_font(p)) {
+            ctx.add_font(FontInsert::new(
+                name,
+                FontData::from_static(bytes),
+                vec![InsertFontFamily { family: FontFamily::Name("bold".into()), priority: FontPriority::Lowest }],
+            ));
+            any = true;
+        }
+    }
+    BOLD_FONT.store(any, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn load_cjk_font(ctx: &egui::Context) {
+    load_bold_font(ctx);
     const CANDIDATES: &[&str] = &[
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", // Debian/Ubuntu
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",      // Arch
@@ -160,7 +204,7 @@ struct RoomView {
     /// 対象より先に届いた編集・削除
     pending_edits: HashMap<OwnedEventId, Msg>,
     pending_deletes: HashSet<OwnedEventId>,
-    /// 対象より先に届いたリアクション
+    /// 対象より先に届いたリアクション・投票の回答・締め切り
     pending_reactions: HashMap<OwnedEventId, Vec<Msg>>,
 }
 
@@ -173,7 +217,7 @@ impl RoomView {
             if !self.seen.insert(m.event_id.clone()) {
                 continue;
             }
-            if m.edit_of.is_some() || m.redacts.is_some() || m.reaction.is_some() {
+            if m.edit_of.is_some() || m.redacts.is_some() || m.reaction.is_some() || m.vote.is_some() || m.ends_poll.is_some() {
                 actions.push(m);
             } else {
                 plain.push(m);
@@ -234,13 +278,44 @@ impl RoomView {
             }
             return;
         }
+        // 投票の回答・締め切り
+        if let Some(target) = a.vote.clone().map(|v| v.0).or(a.ends_poll.clone()) {
+            match self.msgs.iter_mut().find(|m| m.event_id == target) {
+                Some(m) => {
+                    let sender_ok = a.ends_poll.is_none() || a.sender_id == m.sender_id;
+                    if let Some(p) = m.poll.as_mut().filter(|_| !m.deleted && sender_ok) {
+                        match a.vote {
+                            Some((_, picks)) => p.add_vote(a.sender_id, a.ts, picks),
+                            None => {
+                                // 締め切りは投票を作った人のものだけ。締め切り後の回答は数えない
+                                if p.ended.is_none_or(|e| a.ts < e) {
+                                    p.ended = Some(a.ts);
+                                    p.votes.retain(|_, (t, _)| *t <= a.ts);
+                                }
+                            }
+                        }
+                    }
+                }
+                None => self.pending_reactions.entry(target).or_default().push(a),
+            }
+            return;
+        }
         let Some(t) = a.edit_of.clone() else { return };
         match self.msgs.iter_mut().find(|m| m.event_id == t) {
             Some(m) => {
                 // 本人の編集だけ、新しいものだけ反映する
                 if m.sender_id == a.sender_id && !m.deleted && m.edited.is_none_or(|e| e <= a.ts) {
                     m.body = a.body;
+                    m.rich = a.rich;
+                    m.emotes = a.emotes;
                     m.edited = Some(a.ts);
+                    // 投票の編集：回答と締め切りは残して、質問と選択肢を入れ替える
+                    if let (Some(old), Some(new)) = (m.poll.as_mut(), a.poll) {
+                        let (votes, ended) = (std::mem::take(&mut old.votes), old.ended);
+                        **old = *new;
+                        old.votes = votes;
+                        old.ended = ended;
+                    }
                 }
             }
             None => {
@@ -273,6 +348,7 @@ impl RoomView {
                 m.media = None;
                 m.reactions.clear();
                 m.emotes.clear();
+                m.rich = None;
                 true
             }
             None => false,
@@ -290,6 +366,9 @@ fn snippet(m: &Msg) -> String {
     }
     if let Some(media) = &m.media {
         return format!("📎 {}", media.filename);
+    }
+    if let Some(p) = &m.poll {
+        return format!("📊 {}", p.question);
     }
     let line = m.body.lines().next().unwrap_or("");
     let mut out: String = line.chars().take(90).collect();
@@ -309,6 +388,15 @@ enum MsgAct {
     Edit(OwnedEventId),
     Delete(OwnedEventId),
     Copy(String),
+    /// 別のルームへ転送するダイアログを開く
+    Forward(OwnedEventId),
+    /// ピン留めする（false で外す）
+    Pin(OwnedEventId, bool),
+    /// 送信者を無視する（確認を出す）
+    Ignore(OwnedUserId),
+    /// 投票の選択肢を押した (投票, 選択肢の ID)
+    Vote(OwnedEventId, String),
+    EndPoll(OwnedEventId),
 }
 
 /// 送信者の表示名とアイコン
@@ -346,6 +434,7 @@ enum Action {
     Devices,
     SwitchAccount(String),
     AddAccount,
+    NewPoll,
 }
 
 /// 右上に一定時間だけ出す通知
@@ -390,6 +479,18 @@ enum Dialog {
     NewSpace { name: String, topic: String, public: bool, picks: HashSet<OwnedRoomId> },
     NewRoom { name: String, topic: String, public: bool, encrypted: bool, in_space: bool },
     AddToSpace { space: OwnedRoomId, picks: HashSet<OwnedRoomId> },
+    /// メッセージの転送先を選ぶ（text は編集後の本文）
+    Forward { from: OwnedRoomId, event_id: OwnedEventId, text: Option<String>, query: String, pick: Option<OwnedRoomId> },
+    NewPoll { question: String, answers: Vec<String>, disclosed: bool },
+}
+
+/// 入力中の @ メンションの候補
+struct MentionPopup {
+    /// 入力欄での @ の位置（バイト）とカーソルの位置（バイト）
+    at: usize,
+    end: usize,
+    items: Vec<Member>,
+    sel: usize,
 }
 
 /// 背景色だけ透かした見た目を作る
@@ -434,6 +535,9 @@ const HELP: &[(&str, &str)] = &[
     ("/join <#alias:server>", "Join a room"),
     ("/leave", "Leave the current room"),
     ("/file", "Send an image, video or file"),
+    ("/poll [question | option | option …]", "Create a poll"),
+    ("/plain <text>", "Send without Markdown formatting"),
+    ("@name", "Mention someone (Tab or Enter to pick)"),
     ("/verify", "Verify this device"),
     ("/lowmeta on|off", "Low-metadata mode"),
     ("/settings, /alerts, /help", "Open windows"),
@@ -587,6 +691,24 @@ struct App {
     tp_code: String,
     tp_password: String,
     tp_step: Option<backend::ThreePidStep>,
+    /// 届いている招待
+    invites: Vec<InviteEntry>,
+    /// メンション補完用のメンバー（ルームごと）
+    members: HashMap<OwnedRoomId, Vec<Member>>,
+    members_requested: HashSet<OwnedRoomId>,
+    mention: Option<MentionPopup>,
+    /// Esc で閉じたメンション候補（この @ の位置では出し直さない）
+    mention_dismissed: Option<usize>,
+    /// 入力欄に入れたメンション (表示名, ユーザー)
+    mentions: Vec<(String, OwnedUserId)>,
+    /// 送らずに別のルームへ移ったときの下書き（メモリ上だけ。ロックで消す）
+    drafts: HashMap<OwnedRoomId, (String, Vec<(String, OwnedUserId)>)>,
+    /// 無視しているユーザー
+    ignored: Vec<OwnedUserId>,
+    confirm_ignore: Option<OwnedUserId>,
+    /// ピン留めされたメッセージ（読み込んだときのピンの並びと一緒に）
+    pinned: HashMap<OwnedRoomId, (Vec<OwnedEventId>, Option<Vec<Msg>>)>,
+    show_pinned: bool,
 }
 
 impl App {
@@ -685,6 +807,17 @@ impl App {
             tp_code: String::new(),
             tp_password: String::new(),
             tp_step: None,
+            invites: Vec::new(),
+            members: HashMap::new(),
+            members_requested: HashSet::new(),
+            mention: None,
+            mention_dismissed: None,
+            mentions: Vec::new(),
+            drafts: HashMap::new(),
+            ignored: Vec::new(),
+            confirm_ignore: None,
+            pinned: HashMap::new(),
+            show_pinned: false,
         }
     }
 
@@ -729,6 +862,14 @@ impl App {
         self.emote_imgs.clear();
         self.picker = None;
         self.input.zeroize();
+        for (_, (d, _)) in self.drafts.iter_mut() {
+            d.zeroize();
+        }
+        self.drafts.clear();
+        self.mentions.clear();
+        self.mention = None;
+        self.pinned.clear();
+        self.confirm_ignore = None;
         self.reply_to = None;
         self.editing = None;
         self.confirm_delete = None;
@@ -1217,7 +1358,18 @@ impl App {
                 self.status = s;
             }
             Ev::Rooms(r) => self.rooms = r,
-            Ev::Message { .. } | Ev::History { .. } | Ev::Preview { .. } | Ev::Emote { .. } if self.locked => {}
+            Ev::Invites(i) => self.invites = i,
+            Ev::Members { room, list } => {
+                self.members.insert(room, list);
+            }
+            Ev::Ignored(list) => self.ignored = list,
+            Ev::Message { .. } | Ev::History { .. } | Ev::Preview { .. } | Ev::Emote { .. } | Ev::Pinned { .. }
+                if self.locked => {}
+            Ev::Pinned { room, msgs } => {
+                if let Some(p) = self.pinned.get_mut(&room) {
+                    p.1 = Some(msgs);
+                }
+            }
             Ev::Packs { room, packs } => match room {
                 Some(r) => {
                     self.user_packs = Some(packs.iter().filter(|p| p.source == PackSource::User || p.global).cloned().collect());
@@ -1281,11 +1433,46 @@ impl App {
             }
             MsgAct::Edit(id) => {
                 let Some(m) = find(self, &id) else { return };
+                // 書きかけの文は下書きとして残す
+                if self.editing.is_none() && !self.input.trim().is_empty() {
+                    self.drafts.insert(room.clone(), (std::mem::take(&mut self.input), std::mem::take(&mut self.mentions)));
+                }
                 self.reply_to = None;
                 self.editing = Some(id);
                 self.input = m.body.clone();
+                self.mentions.clear();
                 self.focus_input = true;
             }
+            MsgAct::Forward(id) => {
+                let Some(m) = find(self, &id) else { return };
+                let text = (m.edited.is_some() && m.media.is_none()).then(|| m.body.clone());
+                self.dialog = Some(Dialog::Forward { from: room, event_id: id, text, query: String::new(), pick: None });
+            }
+            MsgAct::Pin(id, pin) => self.cmd(Cmd::SetPinned { room, event_id: id, pin }),
+            MsgAct::Ignore(user) => self.confirm_ignore = Some(user),
+            MsgAct::Vote(poll, answer) => {
+                let Some(m) = find(self, &poll) else { return };
+                let Some(p) = &m.poll else { return };
+                if p.ended.is_some() {
+                    return;
+                }
+                let mut mine = p.votes.iter().find(|(u, _)| u.as_str() == self.me).map(|(_, v)| v.1.clone()).unwrap_or_default();
+                if p.max <= 1 {
+                    if mine == [answer.clone()] {
+                        return;
+                    }
+                    mine = vec![answer];
+                } else if let Some(i) = mine.iter().position(|a| *a == answer) {
+                    mine.remove(i);
+                } else if mine.len() >= p.max {
+                    self.toast(tf("You can choose up to {} options", &[&p.max]));
+                    return;
+                } else {
+                    mine.push(answer);
+                }
+                self.cmd(Cmd::Vote { room, poll, answers: mine });
+            }
+            MsgAct::EndPoll(id) => self.cmd(Cmd::EndPoll { room, poll: id }),
             MsgAct::Delete(id) => self.confirm_delete = Some((room, id)),
             MsgAct::Pick(id, pos) => {
                 self.request_packs(&room);
@@ -1347,6 +1534,42 @@ impl App {
         }
     }
 
+    /// ユーザーを無視する前の確認
+    fn ignore_modal(&mut self, ctx: &egui::Context) {
+        let Some(user) = self.confirm_ignore.clone() else { return };
+        let mut close = false;
+        let mut go = false;
+        let r = egui::Modal::new(egui::Id::unique("confirm_ignore")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading(tf("Ignore {}?", &[&user]));
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(t(
+                "You won't see their messages or invites in any room. They are not told about it. \
+                 You can stop ignoring them in Settings → Privacy.",
+            )).wrap());
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let b = egui::Button::new(egui::RichText::new(t("Ignore")).color(egui::Color32::WHITE))
+                    .fill(egui::Color32::from_rgb(190, 50, 50));
+                if ui.add(b).clicked() {
+                    go = true;
+                }
+                if ui.button(t("Cancel")).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if r.should_close() {
+            close = true;
+        }
+        if go {
+            self.cmd(Cmd::IgnoreUser { user });
+        }
+        if go || close {
+            self.confirm_ignore = None;
+        }
+    }
+
     /// 表示中のアカウントに紐づく画面の状態を捨てる
     fn reset_account_view(&mut self) {
         self.unread.clear();
@@ -1376,6 +1599,17 @@ impl App {
         self.reply_to = None;
         self.editing = None;
         self.input.clear();
+        self.drafts.clear();
+        self.mentions.clear();
+        self.mention = None;
+        self.mention_dismissed = None;
+        self.invites.clear();
+        self.members.clear();
+        self.members_requested.clear();
+        self.ignored.clear();
+        self.confirm_ignore = None;
+        self.pinned.clear();
+        self.show_pinned = false;
         self.devices = None;
         self.devices_requested = false;
         self.recovery = None;
@@ -1502,7 +1736,28 @@ impl App {
             self.reply_to = None;
             if self.editing.take().is_some() {
                 self.input.clear();
+                self.mentions.clear();
             }
+            // 書きかけの文はルームごとの下書きにして、移り先の下書きを出す
+            if let Some(old) = self.selected.clone() {
+                let text = std::mem::take(&mut self.input);
+                let mentions = std::mem::take(&mut self.mentions);
+                if text.trim().is_empty() {
+                    self.drafts.remove(&old);
+                } else {
+                    self.drafts.insert(old, (text, mentions));
+                }
+            }
+            if let Some((text, mentions)) = self.drafts.remove(&id) {
+                self.input = text;
+                self.mentions = mentions;
+            } else {
+                self.input.clear();
+                self.mentions.clear();
+            }
+            self.mention = None;
+            self.mention_dismissed = None;
+            self.show_pinned = false;
         }
         self.recent_rooms.retain(|r| r != &id);
         self.recent_rooms.push(id.clone());
@@ -1552,6 +1807,110 @@ impl App {
         emoji::to_html(body, |sc| self.find_emoticon(sc))
     }
 
+    /// カーソルの手前が「@名前の一部」なら、メンションの候補を出す
+    fn update_mention(&mut self, cursor: Option<usize>) {
+        let Some(room) = self.selected.clone() else { return };
+        let Some(cur) = cursor else {
+            self.mention = None;
+            return;
+        };
+        let end = self.input.char_indices().nth(cur).map(|(b, _)| b).unwrap_or(self.input.len());
+        let before = &self.input[..end];
+        let Some(at) = before.rfind('@') else {
+            self.mention = None;
+            return;
+        };
+        let query = &before[at + 1..];
+        let starts_word = before[..at].chars().next_back().is_none_or(char::is_whitespace);
+        if !starts_word || query.chars().any(char::is_whitespace) || query.chars().count() > 32 {
+            self.mention = None;
+            return;
+        }
+        if self.mention_dismissed == Some(at) {
+            return;
+        }
+        self.mention_dismissed = None;
+        // メンバーは @ を打ったときに初めて読む（全ルーム分は取らない）
+        if self.members_requested.insert(room.clone()) {
+            self.cmd(Cmd::LoadMembers { room: room.clone() });
+        }
+        let q = query.to_lowercase();
+        let mut items: Vec<Member> = self
+            .members
+            .get(&room)
+            .map(|list| {
+                list.iter()
+                    .filter(|m| m.name.to_lowercase().contains(&q) || m.id.localpart().to_lowercase().contains(&q))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        // 名前の先頭で当たるものを前に
+        items.sort_by_key(|m| (!m.name.to_lowercase().starts_with(&q), m.name.to_lowercase()));
+        items.truncate(6);
+        let sel = self.mention.as_ref().filter(|m| m.at == at).map(|m| m.sel.min(items.len().saturating_sub(1))).unwrap_or(0);
+        self.mention = Some(MentionPopup { at, end, items, sel });
+    }
+
+    /// 選んだ候補で「@名前の一部」を置き換え、メンションとして覚える
+    fn insert_mention(&mut self, ctx: &egui::Context, input_id: egui::Id, i: usize) {
+        let Some(m) = self.mention.take() else { return };
+        let Some(mem) = m.items.get(i) else { return };
+        if m.end > self.input.len() || m.at >= m.end {
+            return;
+        }
+        let name = mem.name.clone();
+        self.input.replace_range(m.at..m.end, &format!("{name} "));
+        if !self.mentions.iter().any(|(n, u)| *n == name && *u == mem.id) {
+            self.mentions.push((name.clone(), mem.id.clone()));
+        }
+        // カーソルを名前の後ろへ
+        let pos = self.input[..m.at].chars().count() + name.chars().count() + 1;
+        if let Some(mut st) = egui::TextEdit::load_state(ctx, input_id) {
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(pos))));
+            st.store(ctx, input_id);
+        }
+        self.focus_input = true;
+    }
+
+    /// 編集をやめて、書きかけだった下書きを入力欄に戻す
+    fn stop_editing(&mut self) {
+        if self.editing.take().is_some() {
+            self.input.clear();
+            self.mentions.clear();
+            self.restore_draft();
+        }
+    }
+
+    fn restore_draft(&mut self) {
+        if let Some(room) = &self.selected {
+            if let Some((text, mentions)) = self.drafts.remove(room) {
+                self.input = text;
+                self.mentions = mentions;
+            }
+        }
+    }
+
+    /// 文字のメッセージを送る（編集中なら編集）。書式・絵文字・メンションは HTML にする
+    fn send_text(&mut self, room: OwnedRoomId, body: String, markdown: bool) {
+        // 本文に名前が残っているメンションだけ使う
+        let mut mentions: Vec<(String, OwnedUserId)> =
+            std::mem::take(&mut self.mentions).into_iter().filter(|(n, _)| body.contains(n.as_str())).collect();
+        mentions.dedup();
+        let pairs: Vec<(String, String)> = mentions.iter().map(|(n, u)| (n.clone(), u.to_string())).collect();
+        let html = markdown::to_html(&body, markdown, &|s| self.html_for(s), &pairs);
+        let mut ids: Vec<OwnedUserId> = mentions.into_iter().map(|m| m.1).collect();
+        ids.sort();
+        ids.dedup();
+        if let Some(event_id) = self.editing.take() {
+            self.cmd(Cmd::Edit { room: room.clone(), event_id, body, html, mentions: ids });
+            self.restore_draft();
+        } else {
+            let reply_to = self.reply_to.take().map(|r| r.0);
+            self.cmd(Cmd::Send { room, body, html, reply_to, mentions: ids });
+        }
+    }
+
     /// 入力欄の内容を送る。/ で始まればコマンドとして扱う
     fn submit_input(&mut self) {
         let text = std::mem::take(&mut self.input);
@@ -1566,13 +1925,7 @@ impl App {
                 self.toast("Select a room first".into());
                 return;
             };
-            let html = self.html_for(&body);
-            if let Some(event_id) = self.editing.take() {
-                self.cmd(Cmd::Edit { room, event_id, body, html });
-            } else {
-                let reply_to = self.reply_to.take().map(|r| r.0);
-                self.cmd(Cmd::Send { room, body, html, reply_to });
-            }
+            self.send_text(room, body, self.settings.markdown);
             return;
         }
         let rest = &text[1..];
@@ -1585,6 +1938,28 @@ impl App {
             room.clone()
         };
         match name {
+            "plain" if !arg.is_empty() => {
+                if let Some(room) = need_room(self) {
+                    self.send_text(room, arg.to_owned(), false);
+                }
+            }
+            "poll" => {
+                if let Some(room) = need_room(self) {
+                    let parts: Vec<String> = arg.split('|').map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()).collect();
+                    if parts.len() >= 3 && parts.len() <= 21 {
+                        let question = parts[0].clone();
+                        self.cmd(Cmd::SendPoll { room, question, answers: parts[1..].to_vec(), disclosed: true });
+                    } else {
+                        // 足りなければダイアログで続きを入れてもらう
+                        let mut answers: Vec<String> = parts.iter().skip(1).cloned().collect();
+                        while answers.len() < 2 {
+                            answers.push(String::new());
+                        }
+                        let question = parts.first().cloned().unwrap_or_default();
+                        self.dialog = Some(Dialog::NewPoll { question, answers, disclosed: true });
+                    }
+                }
+            }
             "me" if !arg.is_empty() => {
                 if let Some(room) = need_room(self) {
                     self.cmd(Cmd::Emote { room, body: arg.to_owned() });
@@ -1669,6 +2044,7 @@ impl App {
             (t("Manage my devices…").to_owned(), Action::Devices),
             (t("Create a space…").to_owned(), Action::NewSpace),
             (t("Create a room…").to_owned(), Action::NewRoom),
+            (t("Create a poll…").to_owned(), Action::NewPoll),
             (t("Log out").to_owned(), Action::Logout),
         ]);
         v
@@ -1751,6 +2127,13 @@ impl App {
                     in_space: self.space.is_some(),
                 })
             }
+            Action::NewPoll => {
+                if self.selected.is_some() {
+                    self.dialog = Some(Dialog::NewPoll { question: String::new(), answers: vec![String::new(), String::new()], disclosed: true });
+                } else {
+                    self.toast(t("Select a room first").into());
+                }
+            }
         }
     }
 
@@ -1795,11 +2178,11 @@ impl App {
                 self.picker = None;
             } else if self.palette.is_some() {
                 self.palette = None;
+            } else if self.mention.as_ref().is_some_and(|m| !m.items.is_empty()) {
+                self.mention_dismissed = self.mention.take().map(|m| m.at);
             } else if self.reply_to.is_some() || self.editing.is_some() {
                 self.reply_to = None;
-                if self.editing.take().is_some() {
-                    self.input.clear();
-                }
+                self.stop_editing();
             } else {
                 self.show_help = false;
                 self.show_settings = false;
@@ -2079,6 +2462,16 @@ impl App {
                                         &[&format!("{:.0}", new_settings.opacity * 100.0)],
                                     ));
                                 });
+                                widgets::card(ui, t("Messages"), |ui| {
+                                    widgets::setting_row(
+                                        ui,
+                                        t("Format messages with Markdown"),
+                                        t("**bold**, *italic*, `code`, > quotes and lists. /plain sends one message exactly as typed."),
+                                        |ui| {
+                                            widgets::toggle(ui, &mut new_settings.markdown);
+                                        },
+                                    );
+                                });
                             }
                             SettingsTab::Privacy => {
                                 widgets::card(ui, t("Low-metadata mode"), |ui| {
@@ -2105,10 +2498,32 @@ impl App {
                                         t("Read receipts and typing notifications are never sent"),
                                         t("Location and camera data (EXIF) are removed from images"),
                                         t("Opened media is deleted when you quit"),
+                                        t("Unsent drafts are kept only in memory and cleared when the app locks"),
                                     ] {
                                         ui.label(format!("✔  {line}"));
                                     }
                                 });
+                                if !self.decoy {
+                                    widgets::card(ui, t("Ignored users"), |ui| {
+                                        ui.add(egui::Label::new(t(
+                                            "You don't see messages or invites from these people. To ignore someone, \
+                                             right-click one of their messages.",
+                                        )).wrap());
+                                        if self.ignored.is_empty() {
+                                            ui.weak(t("You aren't ignoring anyone."));
+                                        }
+                                        for u in &self.ignored {
+                                            ui.horizontal(|ui| {
+                                                ui.label(u.as_str());
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    if ui.button(t("Stop ignoring")).clicked() {
+                                                        cmd = Some(Cmd::UnignoreUser { user: u.clone() });
+                                                    }
+                                                });
+                                            });
+                                        }
+                                    });
+                                }
                             }
                             SettingsTab::Security => {
                                 widgets::card(ui, t("Key backup"), |ui| {
@@ -2772,6 +3187,8 @@ impl App {
         };
         let current_space = self.space.clone();
         let current_space_name = self.space_name().map(str::to_owned);
+        let selected = self.selected.clone();
+        let encrypted: HashMap<OwnedRoomId, bool> = self.rooms.iter().map(|r| (r.id.clone(), r.encrypted)).collect();
         let pick_list = |ui: &mut egui::Ui, picks: &mut HashSet<OwnedRoomId>, skip: &[OwnedRoomId]| {
             egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                 let mut any = false;
@@ -2795,6 +3212,8 @@ impl App {
             Dialog::NewSpace { .. } => t("Create a space"),
             Dialog::NewRoom { .. } => t("Create a room"),
             Dialog::AddToSpace { .. } => t("Add rooms to space"),
+            Dialog::Forward { .. } => t("Forward message"),
+            Dialog::NewPoll { .. } => t("Create a poll"),
         };
         egui::Window::new(title)
             .open(&mut open)
@@ -2859,6 +3278,73 @@ impl App {
                             encrypted: *encrypted,
                             space: if *in_space { current_space.clone() } else { None },
                         });
+                    }
+                }
+                Dialog::Forward { from, event_id, text, query, pick } => {
+                    ui.add(egui::TextEdit::singleline(query).hint_text(t("Search rooms…")).desired_width(320.0));
+                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                        ui.set_width(320.0);
+                        for (id, name) in rooms.iter().filter(|(_, n)| fuzzy(n, query)) {
+                            if ui.add(egui::Button::selectable(pick.as_ref() == Some(id), name)).clicked() {
+                                *pick = Some(id.clone());
+                            }
+                        }
+                    });
+                    if let Some(to) = pick {
+                        let from_enc = encrypted.get(from).copied().unwrap_or(false);
+                        if from_enc && !encrypted.get(to).copied().unwrap_or(false) {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(220, 160, 40),
+                                t("⚠ That room is not encrypted: the server will be able to read the forwarded message."),
+                            );
+                        }
+                    }
+                    ui.separator();
+                    if ui.add_enabled(pick.is_some(), egui::Button::new(t("Forward"))).clicked() {
+                        if let Some(to) = pick.clone() {
+                            done = Some(Cmd::Forward { from: from.clone(), event_id: event_id.clone(), to, text: text.clone() });
+                        }
+                    }
+                }
+                Dialog::NewPoll { question, answers, disclosed } => {
+                    ui.label(t("Poll type"));
+                    ui.horizontal(|ui| {
+                        ui.radio_value(disclosed, true, t("Open poll"));
+                        ui.radio_value(disclosed, false, t("Closed poll"));
+                    });
+                    ui.weak(if *disclosed {
+                        t("Everyone can see the results while the poll is open")
+                    } else {
+                        t("Results are shown only after the poll ends")
+                    });
+                    ui.add_space(4.0);
+                    ui.label(t("Question"));
+                    ui.add(egui::TextEdit::singleline(question).desired_width(320.0));
+                    ui.add_space(4.0);
+                    ui.label(t("Options"));
+                    let n = answers.len();
+                    let mut remove = None;
+                    for (i, a) in answers.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(a).hint_text(tf("Option {}", &[&(i + 1)])).desired_width(290.0));
+                            if n > 2 && ui.small_button("✕").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = remove {
+                        answers.remove(i);
+                    }
+                    if answers.len() < 20 && ui.button(t("➕ Add option")).clicked() {
+                        answers.push(String::new());
+                    }
+                    ui.separator();
+                    let filled: Vec<String> = answers.iter().map(|a| a.trim().to_owned()).filter(|a| !a.is_empty()).collect();
+                    let ok = !question.trim().is_empty() && filled.len() >= 2;
+                    if ui.add_enabled(ok, egui::Button::new(t("Create poll"))).clicked() {
+                        if let Some(room) = selected.clone() {
+                            done = Some(Cmd::SendPoll { room, question: question.trim().to_owned(), answers: filled, disclosed: *disclosed });
+                        }
                     }
                 }
                 Dialog::AddToSpace { space, picks } => {
@@ -3187,6 +3673,7 @@ impl App {
         });
 
         let mut clicked = None;
+        let mut invite_cmd = None;
         let mut want_avatars = Vec::new();
         let mut action = None;
         let mut new_dialog = None;
@@ -3266,6 +3753,47 @@ impl App {
             });
             ui.add_space(4.0);
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                if !self.invites.is_empty() {
+                    ui.label(egui::RichText::new(tf("Invites ({})", &[&self.invites.len()])).strong());
+                    for inv in &self.invites {
+                        egui::Frame::new()
+                            .fill(ui.visuals().faint_bg_color)
+                            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let icon = if inv.is_space { "◆" } else if inv.direct { "👤" } else { "#" };
+                                ui.add(egui::Label::new(egui::RichText::new(format!("{icon} {}", inv.name)).strong()).truncate());
+                                if let Some(u) = &inv.inviter {
+                                    let who = match &inv.inviter_name {
+                                        Some(n) if n != u.as_str() => format!("{n} ({u})"),
+                                        _ => u.to_string(),
+                                    };
+                                    ui.add(egui::Label::new(egui::RichText::new(tf("Invited by {}", &[&who])).small().weak()).truncate())
+                                        .on_hover_text(&who);
+                                }
+                                ui.horizontal(|ui| {
+                                    if ui.button(t("Join")).clicked() {
+                                        invite_cmd = Some(Cmd::AcceptInvite { room: inv.id.clone() });
+                                    }
+                                    if ui.button(t("Decline")).clicked() {
+                                        invite_cmd = Some(Cmd::DeclineInvite { room: inv.id.clone(), ignore: None });
+                                    }
+                                    if let Some(u) = &inv.inviter {
+                                        ui.menu_button("⋯", |ui| {
+                                            if ui.button(tf("Decline and ignore {}", &[&u])).clicked() {
+                                                invite_cmd = Some(Cmd::DeclineInvite { room: inv.id.clone(), ignore: Some(u.clone()) });
+                                                ui.close();
+                                            }
+                                        });
+                                    }
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                    ui.separator();
+                }
                 for r in &visible {
                     let sel = self.selected.as_ref() == Some(&r.id);
                     let img = match self.room_avatars.get(&r.id) {
@@ -3301,6 +3829,9 @@ impl App {
         });
         if let Some(a) = action {
             self.run(a);
+        }
+        if let Some(c) = invite_cmd {
+            self.cmd(c);
         }
         if new_dialog.is_some() {
             self.dialog = new_dialog;
@@ -3392,30 +3923,95 @@ impl App {
                         });
                     }
                 }
+                if ui
+                    .add_enabled(can_send, egui::Button::new(egui::RichText::new("📊").size(18.0)).min_size(big))
+                    .on_hover_text(t("Create a poll"))
+                    .clicked()
+                {
+                    self.run(Action::NewPoll);
+                }
                 let width = ui.available_width() - 80.0;
                 let mut send = false;
-                let resp = egui::ScrollArea::vertical()
+                // メンション候補が出ているあいだは ↑↓ Tab Enter を候補の操作に使う（入力欄より先に取る）
+                let mut pick_mention = None;
+                if let Some(m) = self.mention.as_mut().filter(|m| !m.items.is_empty()) {
+                    use egui::{Key, Modifiers};
+                    let n = m.items.len();
+                    ui.input_mut(|i| {
+                        if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                            m.sel = (m.sel + 1) % n;
+                        }
+                        if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                            m.sel = (m.sel + n - 1) % n;
+                        }
+                        if i.consume_key(Modifiers::NONE, Key::Tab) || i.consume_key(Modifiers::NONE, Key::Enter) {
+                            pick_mention = Some(m.sel);
+                        }
+                    });
+                }
+                let input_id = egui::Id::unique("composer");
+                let out = egui::ScrollArea::vertical()
                     .id_salt("input_scroll")
                     .max_height(180.0)
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.input)
-                                .hint_text(t("Message…   Enter to send · Shift+Enter for a new line · /help"))
-                                .font(egui::FontId::proportional(15.5))
-                                .desired_rows(2)
-                                .desired_width(width)
-                                .margin(egui::Margin::symmetric(10, 8))
-                                // 改行は Shift+Enter。Enter だけなら送信
-                                .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)),
-                        )
+                        egui::TextEdit::multiline(&mut self.input)
+                            .id(input_id)
+                            .hint_text(t("Message…   Enter to send · Shift+Enter for a new line · /help"))
+                            .font(egui::FontId::proportional(15.5))
+                            .desired_rows(2)
+                            .desired_width(width)
+                            .margin(egui::Margin::symmetric(10, 8))
+                            // 改行は Shift+Enter。Enter だけなら送信
+                            .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter))
+                            .show(ui)
                     })
                     .inner;
+                let resp = out.response.response.clone();
+                let cursor = out.cursor_range.map(|r| r.primary.index.0);
+                if let Some(i) = pick_mention {
+                    self.insert_mention(ui.ctx(), input_id, i);
+                } else if resp.has_focus() {
+                    self.update_mention(cursor);
+                }
+                if let Some(m) = self.mention.as_ref().filter(|m| !m.items.is_empty()) {
+                    let mut chosen = None;
+                    let above = resp.rect.left_top();
+                    let area = egui::Area::new(egui::Id::unique("mention_popup"))
+                        .order(egui::Order::Foreground)
+                        .pivot(egui::Align2::LEFT_BOTTOM)
+                        .fixed_pos(above - egui::vec2(0.0, 4.0))
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.set_min_width(260.0);
+                                for (i, mem) in m.items.iter().enumerate() {
+                                    let label = format!("{}   {}", mem.name, mem.id);
+                                    if ui.add(egui::Button::selectable(i == m.sel, label)).clicked() {
+                                        chosen = Some(i);
+                                    }
+                                }
+                                ui.weak(t("Tab or Enter to choose · Esc to close"));
+                            });
+                        })
+                        .response
+                        .rect;
+                    // 入力欄の外、候補の外を押したら閉じる
+                    let pressed_outside = ui.input(|i| {
+                        i.pointer.any_pressed()
+                            && i.pointer.interact_pos().is_some_and(|p| !area.contains(p) && !resp.rect.contains(p))
+                    });
+                    if let Some(i) = chosen {
+                        self.insert_mention(ui.ctx(), input_id, i);
+                    } else if pressed_outside {
+                        self.mention = None;
+                    }
+                }
                 if self.focus_input {
                     resp.request_focus();
                     self.focus_input = false;
                 }
                 if resp.has_focus()
+                    && pick_mention.is_none()
                     && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift && !i.modifiers.ctrl)
                 {
                     send = true;
@@ -3447,9 +4043,7 @@ impl App {
         });
         if cancel_compose {
             self.reply_to = None;
-            if self.editing.take().is_some() {
-                self.input.clear();
-            }
+            self.stop_editing();
         }
         if edit_last {
             let me = self.me.clone();
@@ -3496,6 +4090,64 @@ impl App {
                     );
                 }
             });
+            let pinned_ids = self.rooms.iter().find(|r| &r.id == room).map(|r| r.pinned.clone()).unwrap_or_default();
+            if !pinned_ids.is_empty() {
+                let entry = self.pinned.entry(room.clone()).or_insert_with(|| (Vec::new(), None));
+                if self.show_pinned && entry.0 != pinned_ids {
+                    entry.0 = pinned_ids.clone();
+                    entry.1 = None;
+                    cmds.push(Cmd::LoadPinned { room: room.clone() });
+                }
+                let arrow = if self.show_pinned { "▴" } else { "▾" };
+                let label = format!("{}  {arrow}", tf("📌 {} pinned message(s)", &[&pinned_ids.len()]));
+                if ui.add(egui::Button::new(label).frame(false)).clicked() {
+                    self.show_pinned = !self.show_pinned;
+                }
+                if self.show_pinned {
+                    egui::Frame::new()
+                        .fill(ui.visuals().faint_bg_color)
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            match &entry.1 {
+                                None => {
+                                    ui.spinner();
+                                }
+                                Some(msgs) => {
+                                    egui::ScrollArea::vertical().id_salt("pinned").max_height(160.0).show(ui, |ui| {
+                                        for m in msgs {
+                                            ui.horizontal(|ui| {
+                                                if !m.deleted {
+                                                    let dark = ui.visuals().dark_mode;
+                                                    let name = self
+                                                        .profiles
+                                                        .get(&m.sender_id)
+                                                        .and_then(|p| p.name.clone())
+                                                        .unwrap_or_else(|| widgets::short_name(m.sender_id.as_str()).to_owned());
+                                                    ui.label(egui::RichText::new(name).strong().color(widgets::user_color(m.sender_id.as_str(), dark)));
+                                                }
+                                                let text = if m.deleted { t("Message not available").to_owned() } else { snippet(m) };
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    if ui.small_button(t("Unpin")).clicked() {
+                                                        acts.push(MsgAct::Pin(m.event_id.clone(), false));
+                                                    }
+                                                    if m.ts > 0 {
+                                                        ui.weak(widgets::clock(m.ts));
+                                                    }
+                                                    // 残りの幅に左から詰めて、はみ出す分は省く
+                                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                                        ui.add(egui::Label::new(text).truncate());
+                                                    });
+                                                });
+                                            });
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                }
+            }
             ui.separator();
             let Some(v) = self.views.get(room) else { return };
             let utd = v.msgs.iter().filter(|m| m.body == backend::UTD).count();
@@ -3519,6 +4171,7 @@ impl App {
             let profiles = &self.profiles;
             let requested = &mut self.profile_requested;
             let me = self.me.as_str();
+            let ignored = &self.ignored;
             egui::ScrollArea::vertical()
                 .stick_to_bottom(true)
                 .auto_shrink(false)
@@ -3529,7 +4182,8 @@ impl App {
                     ui.add_space(4.0);
                     let index: HashMap<&OwnedEventId, &Msg> = v.msgs.iter().map(|m| (&m.event_id, m)).collect();
                     let mut prev: Option<&Msg> = None;
-                    for m in &v.msgs {
+                    // 無視している人のメッセージは出さない
+                    for m in v.msgs.iter().filter(|m| !ignored.contains(&m.sender_id)) {
                         let new_day = prev.is_none_or(|p| !widgets::same_day(p.ts, m.ts));
                         if new_day {
                             widgets::date_divider(ui, m.ts);
@@ -3563,7 +4217,15 @@ impl App {
                             }),
                             editing: self.editing.as_ref() == Some(&m.event_id),
                         };
-                        let mut cx = MsgCx { room_encrypted: encrypted, me, previews, emote_imgs, cmds: &mut cmds, acts: &mut acts };
+                        let mut cx = MsgCx {
+                            room_encrypted: encrypted,
+                            me,
+                            previews,
+                            emote_imgs,
+                            cmds: &mut cmds,
+                            acts: &mut acts,
+                            pinned: &pinned_ids,
+                        };
                         message_ui(ui, m, &who, &mut cx);
                         prev = Some(m);
                     }
@@ -3577,6 +4239,7 @@ impl App {
             self.msg_act(a);
         }
         self.delete_modal(ui.ctx());
+        self.ignore_modal(ui.ctx());
         if let Some(t) = self.copy.take() {
             ui.ctx().copy_text(t);
         }
@@ -3826,6 +4489,49 @@ impl App {
                         }
                     });
                 }
+                VerifyUi::Qr { modules, width } => {
+                    ui.vertical_centered(|ui| {
+                        ui.label(t("Scan this code with your other device (for example, Element on your phone)."));
+                        ui.add_space(6.0);
+                        // 周りに 4 マスの白い余白を付けて描く
+                        let quiet = 4;
+                        let n = width + 2 * quiet;
+                        let px = (240.0 / n as f32).floor().max(2.0);
+                        let size = px * n as f32;
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+                        let p = ui.painter();
+                        p.rect_filled(rect, 4.0, egui::Color32::WHITE);
+                        for y in 0..*width {
+                            for x in 0..*width {
+                                if modules.get(y * width + x).copied().unwrap_or(false) {
+                                    let min = rect.min + egui::vec2((x + quiet) as f32 * px, (y + quiet) as f32 * px);
+                                    p.rect_filled(egui::Rect::from_min_size(min, egui::vec2(px, px)), 0.0, egui::Color32::BLACK);
+                                }
+                            }
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button(t("Compare emoji instead")).clicked() {
+                                cmd = Some(Cmd::VerifyWithEmoji);
+                            }
+                            if ui.button(t("Cancel")).clicked() {
+                                cmd = Some(Cmd::CancelVerification);
+                            }
+                        });
+                    });
+                }
+                VerifyUi::QrScanned => {
+                    ui.label(t("Your other device scanned the code."));
+                    ui.label(t("Confirm only if the other device says the code was read successfully."));
+                    ui.horizontal(|ui| {
+                        if ui.button(t("Yes, it was read")).clicked() {
+                            cmd = Some(Cmd::QrConfirm);
+                        }
+                        if ui.button(t("No")).clicked() {
+                            cmd = Some(Cmd::CancelVerification);
+                        }
+                    });
+                }
                 VerifyUi::Done => {
                     ui.label(t("✔ Verification complete"));
                     if ui.button(t("Close")).clicked() {
@@ -3893,6 +4599,8 @@ struct MsgCx<'a> {
     emote_imgs: &'a mut HashMap<String, Preview>,
     cmds: &'a mut Vec<Cmd>,
     acts: &'a mut Vec<MsgAct>,
+    /// ルームでピン留めされているメッセージ
+    pinned: &'a [OwnedEventId],
 }
 
 /// カスタム絵文字の画像。まだ無ければ取りに行き、None を返す
@@ -4106,6 +4814,221 @@ fn rich_body(ui: &mut egui::Ui, body: &str, emotes: &[(String, String)], cx: &mu
     });
 }
 
+/// コードの背景（どの吹き出しの色の上でも見えるよう、半透明の黒）
+fn code_bg(ui: &egui::Ui) -> egui::Color32 {
+    egui::Color32::from_black_alpha(if ui.visuals().dark_mode { 80 } else { 28 })
+}
+
+/// 書式の 1 区切りの見た目
+fn text_format(ui: &egui::Ui, s: &richtext::Style, size: f32, heading: bool) -> egui::TextFormat {
+    let bold = s.bold || heading || s.mention.is_some();
+    let has_bold = BOLD_FONT.load(std::sync::atomic::Ordering::Relaxed);
+    let family = if s.code {
+        FontFamily::Monospace
+    } else if bold && has_bold {
+        FontFamily::Name("bold".into())
+    } else {
+        FontFamily::Proportional
+    };
+    let text_color = ui.visuals().override_text_color.unwrap_or(ui.visuals().text_color());
+    let mut f = egui::TextFormat::simple(egui::FontId::new(if s.code { size * 0.92 } else { size }, family), egui::Color32::PLACEHOLDER);
+    // 太字のフォントが無ければ、強調の色で代わりにする（自分の吹き出しでは色を変えない）
+    if bold && !has_bold && ui.visuals().override_text_color.is_none() {
+        f.color = ui.visuals().strong_text_color();
+    }
+    f.italics = s.italic;
+    if s.strike {
+        f.strikethrough = egui::Stroke::new(1.0, text_color);
+    }
+    if s.code {
+        f.background = code_bg(ui);
+    }
+    if s.mention.is_some() {
+        f.background = match ui.visuals().override_text_color {
+            Some(_) => egui::Color32::from_white_alpha(45),
+            None => ui.visuals().selection.bg_fill.gamma_multiply(0.45),
+        };
+    }
+    f
+}
+
+/// 書式付きの文字を 1 つの塊として描く。リンクはクリックで行き先の確認へ
+fn styled_text(ui: &mut egui::Ui, items: &[&richtext::Inline], scale: f32, heading: bool) {
+    use richtext::Inline;
+    let size = egui::TextStyle::Body.resolve(ui.style()).size * scale;
+    let link_color = ui.visuals().override_text_color.unwrap_or(ui.visuals().hyperlink_color);
+    let mut job = egui::text::LayoutJob::default();
+    let mut text = String::new();
+    let mut links: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let push = |job: &mut egui::text::LayoutJob, text: &mut String, s: &str, f: egui::TextFormat| {
+        job.append(s, 0.0, f);
+        text.push_str(s);
+    };
+    for it in items {
+        match it {
+            Inline::Break => {
+                let f = text_format(ui, &Default::default(), size, heading);
+                push(&mut job, &mut text, "\n", f);
+            }
+            Inline::Text(t, s) => {
+                let f = text_format(ui, s, size, heading);
+                let mut lf = f.clone();
+                lf.color = link_color;
+                lf.underline = egui::Stroke::new(1.0, link_color);
+                if let Some(url) = &s.link {
+                    let start = text.len();
+                    push(&mut job, &mut text, t, lf);
+                    links.push((start..text.len(), url.clone()));
+                } else if !s.code && s.mention.is_none() {
+                    // 書式の中の素の URL もリンクにする
+                    let mut last = 0;
+                    for r in find_links(t) {
+                        push(&mut job, &mut text, &t[last..r.start], f.clone());
+                        let start = text.len();
+                        push(&mut job, &mut text, &t[r.clone()], lf.clone());
+                        links.push((start..text.len(), t[r.clone()].to_owned()));
+                        last = r.end;
+                    }
+                    push(&mut job, &mut text, &t[last..], f);
+                } else {
+                    push(&mut job, &mut text, t, f);
+                }
+            }
+            Inline::Emote { alt, .. } => {
+                let f = text_format(ui, &Default::default(), size, heading);
+                push(&mut job, &mut text, alt, f);
+            }
+        }
+    }
+    let (pos, galley, resp) = egui::Label::new(job)
+        .wrap()
+        .halign(egui::Align::Min)
+        .selectable(false)
+        .sense(egui::Sense::click())
+        .layout_in_ui(ui);
+    ui.painter().galley(pos, galley.clone(), ui.visuals().override_text_color.unwrap_or(ui.visuals().text_color()));
+    if links.is_empty() {
+        return;
+    }
+    let Some(p) = resp.hover_pos() else { return };
+    let rel = p - pos;
+    let mut ci = 0usize;
+    let mut hit = None;
+    for row in &galley.rows {
+        if row.rect().y_range().contains(rel.y) {
+            for (gi, g) in row.glyphs.iter().enumerate() {
+                let x0 = row.pos.x + g.pos.x;
+                if (x0..x0 + g.advance_width).contains(&rel.x) {
+                    hit = Some(ci + gi);
+                    break;
+                }
+            }
+            break;
+        }
+        ci += row.glyphs.len() + usize::from(row.ends_with_newline);
+    }
+    let Some(byte) = hit.and_then(|c| text.char_indices().nth(c)).map(|(b, _)| b) else { return };
+    let Some((_, url)) = links.iter().find(|(r, _)| r.contains(&byte)) else { return };
+    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    let resp = resp.on_hover_text_at_pointer(url);
+    if resp.clicked() {
+        // すぐには開かず、行き先を確認するダイアログを出す（App::link_modal）
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(PENDING_LINK), url.clone()));
+    }
+}
+
+/// 段落・見出しの中身（カスタム絵文字があれば画像と文字を並べる）
+fn rich_inline(ui: &mut egui::Ui, inl: &[richtext::Inline], scale: f32, heading: bool, cx: &mut MsgCx) {
+    use richtext::Inline;
+    if !inl.iter().any(|i| matches!(i, Inline::Emote { .. })) {
+        styled_text(ui, &inl.iter().collect::<Vec<_>>(), scale, heading);
+        return;
+    }
+    let only = inl.iter().all(|i| match i {
+        Inline::Emote { .. } => true,
+        Inline::Text(t, _) => t.trim().is_empty(),
+        Inline::Break => true,
+    });
+    let size = if only { 48.0 } else { 22.0 * scale };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 1.0;
+        let mut run: Vec<&Inline> = Vec::new();
+        for i in inl {
+            match i {
+                Inline::Emote { alt, url } => {
+                    if !run.is_empty() {
+                        styled_text(ui, &std::mem::take(&mut run), scale, heading);
+                    }
+                    match emote_img(url, size, cx.emote_imgs, cx.cmds) {
+                        Some(img) => {
+                            ui.add(img).on_hover_text(alt);
+                        }
+                        None => {
+                            emote_placeholder(ui, size).on_hover_text(alt);
+                        }
+                    }
+                }
+                Inline::Break => {
+                    if !run.is_empty() {
+                        styled_text(ui, &std::mem::take(&mut run), scale, heading);
+                    }
+                    ui.end_row();
+                }
+                other => run.push(other),
+            }
+        }
+        if !run.is_empty() {
+            styled_text(ui, &run, scale, heading);
+        }
+    });
+}
+
+/// 書式付きの本文（見出し・引用・リスト・コードブロック）
+fn rich_blocks(ui: &mut egui::Ui, blocks: &[richtext::Block], cx: &mut MsgCx) {
+    use richtext::Block;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for b in blocks {
+            match b {
+                Block::Para(inl) => rich_inline(ui, inl, 1.0, false, cx),
+                Block::Heading(level, inl) => {
+                    let scale = [1.45, 1.3, 1.18, 1.08, 1.0, 1.0][usize::from(*level).clamp(1, 6) - 1];
+                    rich_inline(ui, inl, scale, true, cx);
+                }
+                Block::Code(code) => {
+                    egui::Frame::new()
+                        .fill(code_bg(ui))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(egui::RichText::new(code).monospace()).wrap().selectable(false));
+                        });
+                }
+                Block::Quote(inner) => {
+                    let r = egui::Frame::new()
+                        .inner_margin(egui::Margin { left: 10, right: 0, top: 0, bottom: 0 })
+                        .show(ui, |ui| rich_blocks(ui, inner, cx))
+                        .response;
+                    let c = ui.visuals().weak_text_color();
+                    ui.painter().vline(r.rect.left() + 2.0, r.rect.y_range(), egui::Stroke::new(3.0, c));
+                }
+                Block::List { ordered, start, items } => {
+                    for (k, item) in items.iter().enumerate() {
+                        ui.horizontal_top(|ui| {
+                            let mark = if *ordered { format!("{}.", start + k as u64) } else { "•".to_owned() };
+                            ui.label(mark);
+                            ui.vertical(|ui| rich_blocks(ui, item, cx));
+                        });
+                    }
+                }
+                Block::Rule => {
+                    ui.separator();
+                }
+            }
+        }
+    });
+}
+
 /// 吹き出しの下のリアクション。押すと自分のリアクションを付け外しする
 fn reactions_row(ui: &mut egui::Ui, m: &Msg, cx: &mut MsgCx) {
     for r in &m.reactions {
@@ -4216,6 +5139,7 @@ fn message_ui(ui: &mut egui::Ui, m: &Msg, who: &Who, cx: &mut MsgCx) {
     if m.deleted {
         return;
     }
+    let pinned = cx.pinned.contains(&m.event_id);
     let acts = &mut *cx.acts;
     // 吹き出しを押すとリアクション（と返信）の小窓、右クリックでその他の操作
     if resp.hovered() {
@@ -4233,12 +5157,28 @@ fn message_ui(ui: &mut egui::Ui, m: &Msg, who: &Who, cx: &mut MsgCx) {
             let pos = ui.ctx().pointer_interact_pos().unwrap_or(resp.rect.left_bottom());
             acts.push(MsgAct::Pick(m.event_id.clone(), pos));
         }
-        if !m.body.is_empty() && ui.button(t("⎘  Copy text")).clicked() {
+        if !m.body.is_empty() && m.poll.is_none() && ui.button(t("⎘  Copy text")).clicked() {
             acts.push(MsgAct::Copy(m.body.clone()));
+        }
+        let unreadable = m.body == backend::UTD || m.body == backend::UTD_UNTRUSTED;
+        if !unreadable && m.poll.is_none() && ui.button(t("↪  Forward…")).clicked() {
+            acts.push(MsgAct::Forward(m.event_id.clone()));
+        }
+        if ui.button(if pinned { t("📌  Unpin") } else { t("📌  Pin") }).clicked() {
+            acts.push(MsgAct::Pin(m.event_id.clone(), !pinned));
+        }
+        if !who.own {
+            ui.separator();
+            if ui.button(tf("🚫  Ignore {}…", &[&who.name])).clicked() {
+                acts.push(MsgAct::Ignore(m.sender_id.clone()));
+            }
         }
         if who.own {
             ui.separator();
-            if m.media.is_none() && m.body != backend::UTD && ui.button(t("✏  Edit")).clicked() {
+            if m.poll.as_ref().is_some_and(|p| p.ended.is_none()) && ui.button(t("🏁  End poll")).clicked() {
+                acts.push(MsgAct::EndPoll(m.event_id.clone()));
+            }
+            if m.media.is_none() && m.poll.is_none() && m.body != backend::UTD && ui.button(t("✏  Edit")).clicked() {
                 acts.push(MsgAct::Edit(m.event_id.clone()));
             }
             if ui.button(egui::RichText::new(t("🗑  Delete")).color(egui::Color32::from_rgb(220, 80, 70))).clicked() {
@@ -4301,10 +5241,19 @@ fn bubble_content(ui: &mut egui::Ui, m: &Msg, who: &Who, cx: &mut MsgCx) {
         ui.add_space(2.0);
     }
 
+    if let Some(p) = &m.poll {
+        poll_ui(ui, m, p, cx);
+        footer(ui);
+        return;
+    }
+
     let Some(media) = &m.media else {
         // 復号できない・隠したメッセージの定型文は今の言語で出す
         let body = if m.body == backend::UTD || m.body == backend::UTD_UNTRUSTED { t(&m.body) } else { &m.body };
-        rich_body(ui, body, &m.emotes, cx);
+        match &m.rich {
+            Some(blocks) => rich_blocks(ui, blocks, cx),
+            None => rich_body(ui, body, &m.emotes, cx),
+        }
         footer(ui);
         return;
     };
@@ -4404,6 +5353,59 @@ fn bubble_content(ui: &mut egui::Ui, m: &Msg, who: &Who, cx: &mut MsgCx) {
     footer(ui);
 }
 
+/// 投票：質問と選択肢。押すと投票し、結果は締め切り前から見せる設定のときだけ数を出す
+fn poll_ui(ui: &mut egui::Ui, m: &Msg, p: &backend::Poll, cx: &mut MsgCx) {
+    ui.label(egui::RichText::new(format!("📊 {}", p.question)).strong());
+    if p.max > 1 && p.ended.is_none() {
+        ui.label(egui::RichText::new(tf("Choose up to {}", &[&p.max])).small().weak());
+    }
+    ui.add_space(2.0);
+    let counts = p.counts();
+    let voters = p.votes.values().filter(|v| !v.1.is_empty()).count();
+    let mine: Vec<String> = p.votes.iter().find(|(u, _)| u.as_str() == cx.me).map(|(_, v)| v.1.clone()).unwrap_or_default();
+    let show = p.disclosed || p.ended.is_some();
+    let top = counts.iter().copied().max().unwrap_or(0);
+    let width = ui.available_width().clamp(220.0, 420.0);
+    for ((id, text), n) in p.answers.iter().zip(&counts) {
+        let chosen = mine.contains(id);
+        let mark = match (p.max > 1, chosen) {
+            (true, true) => "☑",
+            (true, false) => "☐",
+            (false, true) => "◉",
+            (false, false) => "○",
+        };
+        let won = p.ended.is_some() && top > 0 && *n == top;
+        let mut label = egui::RichText::new(format!("{mark}  {text}"));
+        if won {
+            label = label.strong();
+        }
+        ui.horizontal(|ui| {
+            ui.set_width(width);
+            let b = ui.add_enabled(p.ended.is_none(), egui::Button::selectable(chosen, label).truncate());
+            if b.clicked() {
+                cx.acts.push(MsgAct::Vote(m.event_id.clone(), id.clone()));
+            }
+            if show {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(format!("{}{n}", if won { "🏆 " } else { "" })).small());
+                });
+            }
+        });
+        if show {
+            let frac = if voters > 0 { *n as f32 / voters as f32 } else { 0.0 };
+            ui.add(egui::ProgressBar::new(frac).desired_width(width).desired_height(4.0));
+        }
+    }
+    let status = if p.ended.is_some() {
+        tf("Poll ended · {} vote(s)", &[&voters])
+    } else if show {
+        tf("{} vote(s)", &[&voters])
+    } else {
+        tf("{} vote(s) · results will be shown when the poll ends", &[&voters])
+    };
+    ui.label(egui::RichText::new(status).small().weak());
+}
+
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // 背景はパネル側で（不透明度付きで）塗る
@@ -4474,6 +5476,88 @@ impl eframe::App for App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::*;
+    use backend::Poll;
+
+    fn user(n: &str) -> OwnedUserId {
+        format!("@{n}:example.org").try_into().unwrap()
+    }
+
+    fn ev(n: &str) -> OwnedEventId {
+        format!("${n}").try_into().unwrap()
+    }
+
+    fn poll_msg(max: usize) -> Msg {
+        let mut m = Msg::new(ev("poll"), user("alice"), 100, "Q".into(), Trust::Plain);
+        m.poll = Some(Box::new(Poll {
+            question: "Q".into(),
+            answers: vec![("a".into(), "A".into()), ("b".into(), "B".into())],
+            max,
+            disclosed: true,
+            votes: HashMap::new(),
+            ended: None,
+        }));
+        m
+    }
+
+    fn vote(id: &str, who: &str, ts: u64, picks: &[&str]) -> Msg {
+        let mut m = Msg::new(ev(id), user(who), ts, String::new(), Trust::Plain);
+        m.vote = Some((ev("poll"), picks.iter().map(|p| p.to_string()).collect()));
+        m
+    }
+
+    fn end(id: &str, who: &str, ts: u64) -> Msg {
+        let mut m = Msg::new(ev(id), user(who), ts, String::new(), Trust::Plain);
+        m.ends_poll = Some(ev("poll"));
+        m
+    }
+
+    fn counts(v: &RoomView) -> Vec<usize> {
+        v.msgs[0].poll.as_ref().unwrap().counts()
+    }
+
+    #[test]
+    fn latest_vote_per_user_counts() {
+        let mut v = RoomView::default();
+        v.ingest(vec![poll_msg(1)], false);
+        v.ingest(vec![vote("v1", "bob", 200, &["a"]), vote("v2", "bob", 300, &["b"]), vote("v3", "carol", 250, &["b"])], false);
+        assert_eq!(counts(&v), vec![0, 2]);
+        // 古い回答があとから届いても、新しい方が残る
+        v.ingest(vec![vote("v0", "bob", 150, &["a"])], false);
+        assert_eq!(counts(&v), vec![0, 2]);
+    }
+
+    #[test]
+    fn invalid_and_extra_choices_are_dropped() {
+        let mut v = RoomView::default();
+        v.ingest(vec![poll_msg(1)], false);
+        v.ingest(vec![vote("v1", "bob", 200, &["zzz", "b", "a"])], false);
+        assert_eq!(counts(&v), vec![0, 1]);
+    }
+
+    #[test]
+    fn votes_before_the_poll_are_kept() {
+        let mut v = RoomView::default();
+        v.ingest(vec![vote("v1", "bob", 200, &["a"])], false);
+        v.ingest(vec![poll_msg(1)], true);
+        assert_eq!(counts(&v), vec![1, 0]);
+    }
+
+    #[test]
+    fn only_the_creator_ends_and_late_votes_are_ignored() {
+        let mut v = RoomView::default();
+        v.ingest(vec![poll_msg(1)], false);
+        v.ingest(vec![end("e0", "mallory", 150)], false);
+        assert!(v.msgs[0].poll.as_ref().unwrap().ended.is_none());
+        v.ingest(vec![vote("v1", "bob", 200, &["a"]), end("e1", "alice", 300), vote("v2", "carol", 400, &["b"])], false);
+        let p = v.msgs[0].poll.as_ref().unwrap();
+        assert_eq!(p.ended, Some(300));
+        assert_eq!(p.counts(), vec![1, 0]);
     }
 }
 

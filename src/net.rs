@@ -44,6 +44,9 @@ pub struct Settings {
     /// 通知にルーム名・送信者・本文を出す（オフなら「新着メッセージ」だけ）
     #[serde(default = "yes")]
     pub notify_preview: bool,
+    /// 送るメッセージの Markdown（**太字** など）を書式にする
+    #[serde(default = "yes")]
+    pub markdown: bool,
 }
 
 fn yes() -> bool {
@@ -60,7 +63,7 @@ fn full_opacity() -> f32 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { low_metadata: false, strict_pq: false, theme: Theme::System, opacity: 1.0, auto_lock_mins: default_auto_lock(), lock_with_screen: true, language: Default::default(), notifications: true, notify_preview: true }
+        Self { low_metadata: false, strict_pq: false, theme: Theme::System, opacity: 1.0, auto_lock_mins: default_auto_lock(), lock_with_screen: true, language: Default::default(), notifications: true, notify_preview: true, markdown: true }
     }
 }
 

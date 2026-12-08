@@ -23,14 +23,14 @@ x86_64 Linux 用のパッケージを [Releases](https://github.com/gloomydog/gi
 
 **Debian / Ubuntu**（`.deb`。Ubuntu 24.04 でビルドしたので glibc 2.39 以上が必要：Ubuntu 24.04 以降、Debian 13 以降など）
 ```sh
-sudo apt install ./ginzo_0.2.1-1_amd64.deb
+sudo apt install ./ginzo_0.3.0-1_amd64.deb
 ```
 
-**バイナリ**（[`ginzo-0.2.0-x86_64-linux.tar.gz`](https://github.com/gloomydog/ginZO/releases/tag/v0.2.0)。Arch Linux で fat LTO ビルド。0.2.1 はパッケージの追加だけなので tar.gz は 0.2.0 のまま）
+**バイナリ**（[`ginzo-0.3.0-x86_64-linux.tar.gz`](https://github.com/gloomydog/ginZO/releases/tag/v0.3.0)。Arch Linux で fat LTO ビルド）
 **glibc 2.43 以上**（今の Arch Linux など）と **SQLite 3**（libsqlite3）が必要。
 ```sh
-tar xzf ginzo-0.2.0-x86_64-linux.tar.gz
-cd ginzo-0.2.0-x86_64-linux
+tar xzf ginzo-0.3.0-x86_64-linux.tar.gz
+cd ginzo-0.3.0-x86_64-linux
 ./ginzo
 # アプリ一覧に登録する場合
 install -Dm755 ginzo ~/.local/bin/ginzo
@@ -128,6 +128,7 @@ Arch Linux・KDE Plasma（Wayland）で、配布用ビルド（`cargo build --pr
   - ローカルデータは保管庫（vault.json）にまとめ、起動パスフレーズ 1 つで全アカウントを守る
 - 同期：サーバーが対応していれば Simplified Sliding Sync（MSC4186）、無ければ従来の /sync（低メタデータモードでは常に従来方式）
 - Invisible Cryptography（MSC4153）：持ち主が検証していない端末からのメッセージは表示せず、未検証の自分の端末には検証を促す
+- 端末の検証：相手の端末がカメラで読めるなら QR コードを表示（スマートフォンの Element などで読み取る）。「Compare emoji instead」で絵文字の照合に切り替えられる
 - OAuth の登録で送るアプリのページは環境変数 GINZO_CLIENT_URI で変えられる（既定は https://github.com/gloomydog/ginZO）
 
 ## ロック・端末管理
@@ -144,6 +145,18 @@ Arch Linux・KDE Plasma（Wayland）で、配布用ビルド（`cargo build --pr
 - 吹き出しの下のリアクションを押すと、自分のリアクションを付け外し（マウスを乗せると誰が付けたか表示）
 - 右クリック → Reply / React / Copy text / Edit / Delete（編集・削除は自分のメッセージのみ）
 - 空の入力欄で ↑ → 自分の最後のメッセージを編集
+- 右クリック → Forward…（別のルームへ転送。暗号化ルームから暗号化されていないルームへ送るときは警告）、Pin（ピン留め）、Ignore（送信者を無視）
+- ピン留めがあるルームでは、上部の「📌 N pinned message(s)」で一覧を開く
+
+## 書式・メンション・下書き
+- Markdown で書式を付けて送る（`**太字**`、`*斜体*`、`` `コード` ``、```` ``` ```` のコードブロック、`> 引用`、箇条書き、`~~取り消し線~~`）。改行はそのまま改行。入力した HTML はタグとして送らず文字のまま。受け取った書式付きメッセージ（見出し・太字・引用・リスト・コードなど）もその書式で表示（外部の画像は読み込まない）。⚙ Settings → Appearance → Messages でオフにできる。`/plain 本文` でその 1 通だけ書式なし
+- `@` に続けて名前の一部を入力するとメンバーの候補が出る（↑↓ で選び Tab / Enter で決定、Esc で閉じる）。m.mentions を付けて送るので相手に通知が届く。メンバー一覧は @ を入力したルームでだけ読み込む
+- 送らずに別のルームへ移ると、ルームごとに下書きとして残る。下書きはメモリ上だけで、ロック・終了で消える
+
+## 招待・無視・投票
+- 届いた招待はルーム一覧の上に表示。Join（参加）/ Decline（拒否）/ ⋯ → 断って招待した人を無視
+- 無視したユーザーのメッセージと招待は表示されない（相手には知らされない）。⚙ Settings → Privacy → Ignored users で解除
+- 投票（MSC3381）：入力欄の 📊 ボタン（公開投票／締め切りまで結果を隠す非公開投票を選べる）、`/poll 質問 | 選択肢1 | 選択肢2`、またはコマンドパレットの「Create a poll…」。選択肢を押して投票（押し直すと変更）。自分の投票は右クリック → End poll で締め切り
 
 ## カスタム絵文字・ステッカー（MSC2545）
 - ⚙ Settings → Emoji：ショートコードを決めて「Add image…」で自分のパックに画像を追加（アカウントに保存され、全ルームで使える）
@@ -167,7 +180,7 @@ Arch Linux・KDE Plasma（Wayland）で、配布用ビルド（`cargo build --pr
 
 ## 操作
 - Ctrl+K：コマンドパレット（ルーム検索・各種操作） / Alt+↑↓：ルーム切替 / Ctrl+,：設定 / Esc：閉じる
-- 入力欄のコマンド：/me /join /leave /file /verify /lowmeta on|off /settings /alerts /help（//text で / から始まる文を送信）
+- 入力欄のコマンド：/me /join /leave /file /poll /plain /verify /lowmeta on|off /settings /alerts /help（//text で / から始まる文を送信）
 
 ## データの場所
 ~/.local/share/ginzo/ （vault.json と accounts/。どちらも暗号化済み）

@@ -18,7 +18,8 @@ use matrix_sdk::{
     },
     media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings},
     encryption::verification::{
-        SasState, SasVerification, Verification, VerificationRequest, VerificationRequestState,
+        QrVerification, QrVerificationState, SasState, SasVerification, Verification, VerificationRequest,
+        VerificationRequestState,
     },
     room::MessagesOptions,
     ruma::{
@@ -83,9 +84,37 @@ pub enum Cmd {
     /// パスフレーズを忘れたとき：ローカルデータを消してログイン画面へ
     Reset,
     Logout,
-    /// html はカスタム絵文字を含むときの本文（MSC2545）
-    Send { room: OwnedRoomId, body: String, html: Option<String>, reply_to: Option<OwnedEventId> },
-    Edit { room: OwnedRoomId, event_id: OwnedEventId, body: String, html: Option<String> },
+    /// html は書式・カスタム絵文字（MSC2545）・メンションを含むときの本文。mentions は m.mentions に入れる相手
+    Send {
+        room: OwnedRoomId,
+        body: String,
+        html: Option<String>,
+        reply_to: Option<OwnedEventId>,
+        mentions: Vec<OwnedUserId>,
+    },
+    Edit { room: OwnedRoomId, event_id: OwnedEventId, body: String, html: Option<String>, mentions: Vec<OwnedUserId> },
+    /// 招待を受ける
+    AcceptInvite { room: OwnedRoomId },
+    /// 招待を断る。ignore があれば招待した人を無視リストにも入れる
+    DeclineInvite { room: OwnedRoomId, ignore: Option<OwnedUserId> },
+    /// メンション補完のため、ルームのメンバーを読む
+    LoadMembers { room: OwnedRoomId },
+    /// ユーザーを無視する（その人のメッセージと招待がサーバーから届かなくなる）
+    IgnoreUser { user: OwnedUserId },
+    UnignoreUser { user: OwnedUserId },
+    /// メッセージを別のルームへ転送する。text は編集後の本文（編集されていれば）
+    Forward { from: OwnedRoomId, event_id: OwnedEventId, to: OwnedRoomId, text: Option<String> },
+    /// ピン留めされたメッセージを読む
+    LoadPinned { room: OwnedRoomId },
+    /// ピン留めする／外す
+    SetPinned { room: OwnedRoomId, event_id: OwnedEventId, pin: bool },
+    /// 投票を作る
+    /// disclosed が false なら、結果は締め切りまで見せない
+    SendPoll { room: OwnedRoomId, question: String, answers: Vec<String>, disclosed: bool },
+    /// 投票する（answers は選んだ選択肢の ID。空なら取り消し）
+    Vote { room: OwnedRoomId, poll: OwnedEventId, answers: Vec<String> },
+    /// 自分の投票を締め切る
+    EndPoll { room: OwnedRoomId, poll: OwnedEventId },
     /// メッセージにリアクション。key は絵文字か mxc://（カスタム絵文字）
     React { room: OwnedRoomId, event_id: OwnedEventId, key: String, shortcode: Option<String> },
     SendSticker { room: OwnedRoomId, emote: Emote },
@@ -167,6 +196,10 @@ pub enum Cmd {
     AcceptRequest,
     SasConfirm,
     SasMismatch,
+    /// QR コードをやめて絵文字で検証する
+    VerifyWithEmoji,
+    /// 相手の端末が QR コードを読み取ったことを確かめた
+    QrConfirm,
     CancelVerification,
 }
 
@@ -249,6 +282,63 @@ pub struct Msg {
     pub emotes: Vec<(String, String)>,
     /// ステッカー（m.sticker）
     pub sticker: bool,
+    /// 書式付きの本文（HTML を解釈したもの）。書式が無ければ None で、body をそのまま出す
+    pub rich: Option<Arc<Vec<crate::richtext::Block>>>,
+    /// 投票（MSC3381）
+    pub poll: Option<Box<Poll>>,
+    /// これは投票への回答：(投票, 選んだ選択肢)
+    pub vote: Option<(OwnedEventId, Vec<String>)>,
+    /// これは投票の締め切り：対象の投票
+    pub ends_poll: Option<OwnedEventId>,
+}
+
+/// 投票の内容と集計（集計は UI 側で回答を集める）
+#[derive(Clone)]
+pub struct Poll {
+    pub question: String,
+    /// (ID, 表示)
+    pub answers: Vec<(String, String)>,
+    /// 選べる数
+    pub max: usize,
+    /// 締め切り前から結果を見せる
+    pub disclosed: bool,
+    /// 人ごとの最新の回答 (時刻, 選択肢)
+    pub votes: std::collections::HashMap<OwnedUserId, (u64, Vec<String>)>,
+    /// 締め切られた時刻
+    pub ended: Option<u64>,
+}
+
+impl Poll {
+    /// 選択肢ごとの票数（無効な回答は数えない）
+    pub fn counts(&self) -> Vec<usize> {
+        let mut n = vec![0; self.answers.len()];
+        for (_, picks) in self.votes.values() {
+            for p in picks {
+                if let Some(i) = self.answers.iter().position(|(id, _)| id == p) {
+                    n[i] += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// 回答を数える。締め切り後のものや古いものは無視し、選びすぎた分は先頭から max 個だけ使う
+    pub fn add_vote(&mut self, user: OwnedUserId, ts: u64, picks: Vec<String>) {
+        if self.ended.is_some_and(|e| ts > e) {
+            return;
+        }
+        if self.votes.get(&user).is_some_and(|(t, _)| *t > ts) {
+            return;
+        }
+        let mut valid: Vec<String> = Vec::new();
+        for p in picks {
+            if self.answers.iter().any(|(id, _)| *id == p) && !valid.contains(&p) {
+                valid.push(p);
+            }
+        }
+        valid.truncate(self.max.max(1));
+        self.votes.insert(user, (ts, valid));
+    }
 }
 
 /// 同じキーのリアクションをまとめたもの
@@ -278,6 +368,10 @@ impl Msg {
             reactions: Vec::new(),
             emotes: Vec::new(),
             sticker: false,
+            rich: None,
+            poll: None,
+            vote: None,
+            ends_poll: None,
         }
     }
 }
@@ -357,12 +451,37 @@ pub struct RoomEntry {
     pub is_space: bool,
     /// スペースのとき：中に入っているルーム
     pub children: Vec<OwnedRoomId>,
+    /// ピン留めされたメッセージ
+    pub pinned: Vec<OwnedEventId>,
+}
+
+/// 届いている招待
+#[derive(Clone)]
+pub struct InviteEntry {
+    pub id: OwnedRoomId,
+    pub name: String,
+    pub inviter: Option<OwnedUserId>,
+    pub inviter_name: Option<String>,
+    pub is_space: bool,
+    /// 1 対 1 の会話への招待
+    pub direct: bool,
+}
+
+/// メンション補完に使うルームのメンバー
+#[derive(Clone)]
+pub struct Member {
+    pub id: OwnedUserId,
+    pub name: String,
 }
 
 pub enum VerifyUi {
     Incoming(String),
     Waiting(String),
     Emojis(Vec<(String, String)>),
+    /// 相手に読んでもらう QR コード（width×width の黒白）
+    Qr { modules: Vec<bool>, width: usize },
+    /// 相手が QR コードを読み取った：相手の画面で成功したか確かめてもらう
+    QrScanned,
     Done,
     Cancelled(String),
 }
@@ -412,6 +531,12 @@ pub enum Ev {
     LoggedIn { user_id: String },
     Status(String),
     Rooms(Vec<RoomEntry>),
+    Invites(Vec<InviteEntry>),
+    Members { room: OwnedRoomId, list: Vec<Member> },
+    /// 無視しているユーザー
+    Ignored(Vec<OwnedUserId>),
+    /// ピン留めされたメッセージ（ピン留めの順）
+    Pinned { room: OwnedRoomId, msgs: Vec<Msg> },
     Message { room: OwnedRoomId, msg: Msg },
     /// 古い順。`end` は次にさらに遡るためのトークン
     /// cached: ローカルのイベントキャッシュから出した仮の表示（end は使わない）
@@ -471,6 +596,7 @@ impl Ui {
 struct VerifyState {
     request: Arc<Mutex<Option<VerificationRequest>>>,
     sas: Arc<Mutex<Option<SasVerification>>>,
+    qr: Arc<Mutex<Option<QrVerification>>>,
 }
 
 pub fn data_dir() -> PathBuf {
@@ -1204,23 +1330,32 @@ pub async fn run(
                         open_all(&vs, &mut sessions, &ui, &verify, &settings).await;
                     }
                 }
-                Cmd::Send { room, body, html, reply_to } => {
+                Cmd::Send { room, body, html, reply_to, mentions } => {
+                    use matrix_sdk::ruma::events::Mentions;
                     let client = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    // m.mentions は常に付ける（空なら、本文中の名前で通知されることも無い）
+                    let mentions = Mentions::with_user_ids(mentions);
                     let content = match reply_to {
-                        None => match html {
-                            Some(h) => RoomMessageEventContent::text_html(body, h),
-                            None => RoomMessageEventContent::text_plain(body),
-                        },
+                        None => {
+                            let mut c = match html {
+                                Some(h) => RoomMessageEventContent::text_html(body, h),
+                                None => RoomMessageEventContent::text_plain(body),
+                            };
+                            c.mentions = Some(mentions);
+                            c
+                        }
                         Some(event_id) => {
                             use matrix_sdk::room::reply::{EnforceThread, Reply};
                             use matrix_sdk::ruma::events::room::message::{
                                 AddMentions, RoomMessageEventContentWithoutRelation,
                             };
                             let r = client.get_room(&room).ok_or(anyhow::anyhow!(t("Unknown room")))?;
-                            let c = match html {
+                            let mut c = match html {
                                 Some(h) => RoomMessageEventContentWithoutRelation::text_html(body, h),
                                 None => RoomMessageEventContentWithoutRelation::text_plain(body),
                             };
+                            // 返信先の送信者はこれに加えられる
+                            c.mentions = Some(mentions);
                             r.make_reply_event(
                                 c,
                                 Reply { event_id, enforce_thread: EnforceThread::MaybeThreaded, add_mentions: AddMentions::Yes },
@@ -1231,7 +1366,7 @@ pub async fn run(
                     };
                     let _ = out_tx.send(Outgoing { client, room, content, jitter: settings.low_metadata });
                 }
-                Cmd::Edit { room, event_id, body, html } => {
+                Cmd::Edit { room, event_id, body, html, mentions } => {
                     use matrix_sdk::room::edit::EditedContent;
                     use matrix_sdk::ruma::events::{
                         AnyMessageLikeEventContent, room::message::RoomMessageEventContentWithoutRelation,
@@ -1241,9 +1376,13 @@ pub async fn run(
                     let edit = r
                         .make_edit_event(
                             &event_id,
-                            EditedContent::RoomMessage(match html {
-                                Some(h) => RoomMessageEventContentWithoutRelation::text_html(body, h),
-                                None => RoomMessageEventContentWithoutRelation::text_plain(body),
+                            EditedContent::RoomMessage({
+                                let mut c = match html {
+                                    Some(h) => RoomMessageEventContentWithoutRelation::text_html(body, h),
+                                    None => RoomMessageEventContentWithoutRelation::text_plain(body),
+                                };
+                                c.mentions = Some(matrix_sdk::ruma::events::Mentions::with_user_ids(mentions));
+                                c
                             }),
                         )
                         .await
@@ -1367,6 +1506,156 @@ pub async fn run(
                         let bytes = fetch_emote(&c, &url).await.map(Arc::from);
                         ui.send(Ev::Emote { url, bytes });
                     });
+                }
+                Cmd::AcceptInvite { room } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let r = c.get_room(&room).ok_or(anyhow::anyhow!(t("Unknown room")))?;
+                    r.join().await?;
+                    send_rooms(&c, &ui).await;
+                    ui.send(Ev::OpenRoom(room));
+                }
+                Cmd::DeclineInvite { room, ignore } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    if let Some(r) = c.get_room(&room) {
+                        r.leave().await?;
+                    }
+                    if let Some(u) = ignore {
+                        c.account().ignore_user(&u).await?;
+                        send_ignored(&c, &ui).await;
+                        ui.send(Ev::Status(i18n::tf("Declined the invite and ignored {}", &[&u])));
+                    } else {
+                        ui.send(Ev::Status(t("Declined the invite").into()));
+                    }
+                    send_rooms(&c, &ui).await;
+                }
+                Cmd::LoadMembers { room } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let ui = ui.clone();
+                    tokio::spawn(async move {
+                        let Some(r) = c.get_room(&room) else { return };
+                        match r.members(matrix_sdk::RoomMemberships::JOIN).await {
+                            Ok(members) => {
+                                let me = c.user_id().map(|u| u.to_owned());
+                                let list = members
+                                    .iter()
+                                    .filter(|m| Some(m.user_id()) != me.as_deref())
+                                    .map(|m| Member { id: m.user_id().to_owned(), name: m.name().to_owned() })
+                                    .collect();
+                                ui.send(Ev::Members { room, list });
+                            }
+                            Err(e) => ui.send(Ev::Status(i18n::tf("Error: could not load the members: {}", &[&e]))),
+                        }
+                    });
+                }
+                Cmd::IgnoreUser { user } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    c.account().ignore_user(&user).await?;
+                    send_ignored(&c, &ui).await;
+                    ui.send(Ev::Status(i18n::tf("Ignored {}", &[&user])));
+                }
+                Cmd::UnignoreUser { user } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    c.account().unignore_user(&user).await?;
+                    send_ignored(&c, &ui).await;
+                    ui.send(Ev::Status(i18n::tf("Stopped ignoring {}", &[&user])));
+                }
+                Cmd::Forward { from, event_id, to, text } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let src = c.get_room(&from).ok_or(anyhow::anyhow!(t("Unknown room")))?;
+                    let ev = src.load_or_fetch_event(&event_id, None).await?;
+                    let content = forward_content(&ev, text)?;
+                    let target = c.get_room(&to).ok_or(anyhow::anyhow!(t("Unknown room")))?;
+                    let jitter = settings.low_metadata;
+                    let ui = ui.clone();
+                    tokio::spawn(async move {
+                        if jitter {
+                            tokio::time::sleep(Duration::from_millis(secure::random_ms(500, 4000))).await;
+                        }
+                        match target.send(content).await {
+                            Ok(_) => ui.send(Ev::Status(t("Forwarded").into())),
+                            Err(e) => ui.send(Ev::Status(error_text(&e.to_string()))),
+                        }
+                    });
+                }
+                Cmd::LoadPinned { room } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let ui = ui.clone();
+                    tokio::spawn(async move {
+                        let Some(r) = c.get_room(&room) else { return };
+                        let mut msgs = Vec::new();
+                        // 新しくピン留めしたものから（多すぎるときは 20 件まで）
+                        for id in r.pinned_event_ids().unwrap_or_default().iter().rev().take(20) {
+                            let m = match r.load_or_fetch_event(id, None).await {
+                                Ok(ev) => timeline_to_msg(&ev),
+                                Err(_) => None,
+                            };
+                            msgs.push(m.unwrap_or_else(|| {
+                                let mut m = Msg::new(id.clone(), c.user_id().unwrap().to_owned(), 0, String::new(), Trust::Plain);
+                                m.deleted = true;
+                                m
+                            }));
+                        }
+                        ui.send(Ev::Pinned { room, msgs });
+                    });
+                }
+                Cmd::SetPinned { room, event_id, pin } => {
+                    use matrix_sdk::ruma::events::room::pinned_events::RoomPinnedEventsEventContent;
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let r = c.get_room(&room).ok_or(anyhow::anyhow!(t("Unknown room")))?;
+                    let mut ids = r.pinned_event_ids().unwrap_or_default();
+                    ids.retain(|e| e != &event_id);
+                    if pin {
+                        ids.push(event_id);
+                    }
+                    r.send_state_event(RoomPinnedEventsEventContent::new(ids)).await?;
+                    ui.send(Ev::Status(if pin { t("Pinned") } else { t("Unpinned") }.into()));
+                }
+                Cmd::SendPoll { room, question, answers, disclosed } => {
+                    use matrix_sdk::ruma::events::poll::unstable_start::{
+                        NewUnstablePollStartEventContent, UnstablePollAnswer, UnstablePollAnswers,
+                        UnstablePollStartContentBlock,
+                    };
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let list: Vec<UnstablePollAnswer> = answers
+                        .iter()
+                        .enumerate()
+                        .map(|(i, a)| UnstablePollAnswer::new(format!("a{i}"), a.clone()))
+                        .collect();
+                    let answers = UnstablePollAnswers::try_from(list)
+                        .map_err(|_| anyhow::anyhow!(t("A poll needs 2 to 20 options")))?;
+                    // 古いクライアント向けの文字での表示
+                    let mut text = question.clone();
+                    for (i, a) in answers.iter().enumerate() {
+                        text.push_str(&format!("\n{}. {}", i + 1, a.text));
+                    }
+                    let mut block = UnstablePollStartContentBlock::new(question, answers);
+                    if !disclosed {
+                        block.kind = matrix_sdk::ruma::events::poll::start::PollKind::Undisclosed;
+                    }
+                    let content = NewUnstablePollStartEventContent::plain_text(text, block);
+                    let r = c.get_room(&room).ok_or(anyhow::anyhow!(t("Unknown room")))?;
+                    r.send(content).await?;
+                }
+                Cmd::Vote { room, poll, answers } => {
+                    use matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent;
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let r = c.get_room(&room).ok_or(anyhow::anyhow!(t("Unknown room")))?;
+                    let jitter = settings.low_metadata;
+                    let ui = ui.clone();
+                    tokio::spawn(async move {
+                        if jitter {
+                            tokio::time::sleep(Duration::from_millis(secure::random_ms(500, 4000))).await;
+                        }
+                        if let Err(e) = r.send(UnstablePollResponseEventContent::new(answers, poll)).await {
+                            ui.send(Ev::Status(error_text(&e.to_string())));
+                        }
+                    });
+                }
+                Cmd::EndPoll { room, poll } => {
+                    use matrix_sdk::ruma::events::poll::unstable_end::UnstablePollEndEventContent;
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let r = c.get_room(&room).ok_or(anyhow::anyhow!(t("Unknown room")))?;
+                    r.send(UnstablePollEndEventContent::new("The poll has ended.", poll)).await?;
                 }
                 Cmd::Delete { room, event_id } => {
                     let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
@@ -1806,7 +2095,26 @@ pub async fn run(
                         sas.mismatch().await?;
                     }
                 }
+                Cmd::VerifyWithEmoji => {
+                    let req = verify.request.lock().await.clone();
+                    if let Some(req) = req {
+                        ui.send(Ev::Verify(VerifyUi::Waiting(t("Waiting for the other device…").into())));
+                        // 状態の変化（SasV1 への移行）は track_request が受け取る
+                        if req.start_sas().await?.is_none() {
+                            anyhow::bail!(t("The other device can't compare emoji"));
+                        }
+                    }
+                }
+                Cmd::QrConfirm => {
+                    if let Some(qr) = verify.qr.lock().await.clone() {
+                        qr.confirm().await?;
+                        ui.send(Ev::Verify(VerifyUi::Waiting(t("Finishing verification…").into())));
+                    }
+                }
                 Cmd::CancelVerification => {
+                    if let Some(qr) = verify.qr.lock().await.take() {
+                        let _ = qr.cancel().await;
+                    }
                     if let Some(sas) = verify.sas.lock().await.take() {
                         let _ = sas.cancel().await;
                     }
@@ -2471,6 +2779,71 @@ async fn start(
         );
     }
 
+    // 無視リストが変わった（他の端末で変えた場合も）
+    {
+        let ui = ui.clone();
+        c.add_event_handler(
+            move |_: matrix_sdk::ruma::events::ignored_user_list::IgnoredUserListEvent, client: Client| {
+                let ui = ui.clone();
+                async move { send_ignored(&client, &ui).await }
+            },
+        );
+    }
+    send_ignored(c, ui).await;
+
+    // 投票・回答・締め切り
+    {
+        let ui = ui.clone();
+        c.add_event_handler(
+            move |ev: matrix_sdk::ruma::events::poll::unstable_start::OriginalSyncUnstablePollStartEvent,
+                  room: Room,
+                  client: Client,
+                  enc: Option<EncryptionInfo>| {
+                let ui = ui.clone();
+                async move {
+                    let m = poll_msg(
+                        ev.event_id.clone(),
+                        ev.sender.clone(),
+                        u64::from(ev.origin_server_ts.0),
+                        &ev.content,
+                        trust_of(enc.as_ref()),
+                    );
+                    if m.edit_of.is_none() {
+                        notify_message(&client, &room, &ui, since, &m).await;
+                    }
+                    ui.send(Ev::Message { room: room.room_id().to_owned(), msg: m });
+                }
+            },
+        );
+    }
+    {
+        let ui = ui.clone();
+        c.add_event_handler(
+            move |ev: matrix_sdk::ruma::events::poll::unstable_response::OriginalSyncUnstablePollResponseEvent,
+                  room: Room| {
+                let ui = ui.clone();
+                async move {
+                    let mut m = Msg::new(ev.event_id.clone(), ev.sender.clone(), u64::from(ev.origin_server_ts.0), String::new(), Trust::Plain);
+                    m.vote = Some((ev.content.relates_to.event_id.clone(), ev.content.poll_response.answers.clone()));
+                    ui.send(Ev::Message { room: room.room_id().to_owned(), msg: m });
+                }
+            },
+        );
+    }
+    {
+        let ui = ui.clone();
+        c.add_event_handler(
+            move |ev: matrix_sdk::ruma::events::poll::unstable_end::OriginalSyncUnstablePollEndEvent, room: Room| {
+                let ui = ui.clone();
+                async move {
+                    let mut m = Msg::new(ev.event_id.clone(), ev.sender.clone(), u64::from(ev.origin_server_ts.0), String::new(), Trust::Plain);
+                    m.ends_poll = Some(ev.content.relates_to.event_id.clone());
+                    ui.send(Ev::Message { room: room.room_id().to_owned(), msg: m });
+                }
+            },
+        );
+    }
+
     // to-device の検証リクエスト（自分の別端末からの検証は通常こちら）
     {
         let ui = ui.clone();
@@ -2627,6 +3000,7 @@ async fn sliding_sync(c: &Client, version: matrix_sdk::sliding_sync::Version) ->
             state(StateEventType::RoomEncryption, ""),
             state(StateEventType::RoomPowerLevels, ""),
             state(StateEventType::RoomJoinRules, ""),
+            state(StateEventType::RoomPinnedEvents, ""),
             state(StateEventType::SpaceChild, "*"),
             state(StateEventType::SpaceParent, "*"),
             state(StateEventType::from(emoji::ROOM_EMOTES), "*"),
@@ -2654,10 +3028,64 @@ async fn send_rooms(c: &Client, ui: &Ui) {
         let encrypted = r.encryption_state().is_encrypted();
         let is_space = r.is_space();
         let children = if is_space { space_children(&r).await } else { Vec::new() };
-        rooms.push(RoomEntry { id: r.room_id().to_owned(), name, encrypted, is_space, children });
+        let pinned = r.pinned_event_ids().unwrap_or_default();
+        rooms.push(RoomEntry { id: r.room_id().to_owned(), name, encrypted, is_space, children, pinned });
     }
     rooms.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     ui.send(Ev::Rooms(rooms));
+
+    let mut invites = Vec::new();
+    for r in c.invited_rooms() {
+        let name = r
+            .display_name()
+            .await
+            .map(|n| n.to_string())
+            .unwrap_or_else(|_| r.room_id().to_string());
+        let (inviter, inviter_name) = match r.invite_details().await {
+            Ok(d) => (Some(d.inviter_id), d.inviter.map(|m| m.name().to_owned())),
+            Err(_) => (None, None),
+        };
+        let direct = r.is_direct().await.unwrap_or(false);
+        invites.push(InviteEntry { id: r.room_id().to_owned(), name, inviter, inviter_name, is_space: r.is_space(), direct });
+    }
+    invites.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    ui.send(Ev::Invites(invites));
+}
+
+/// 無視しているユーザーの一覧を UI へ
+async fn send_ignored(c: &Client, ui: &Ui) {
+    use matrix_sdk::ruma::events::ignored_user_list::IgnoredUserListEventContent;
+    let list = match c.account().account_data::<IgnoredUserListEventContent>().await {
+        Ok(Some(raw)) => raw.deserialize().map(|c| c.ignored_users.into_keys().collect()).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    ui.send(Ev::Ignored(list));
+}
+
+/// 転送する内容：返信・スレッドなどの関係を外した、元のメッセージの中身
+fn forward_content(
+    ev: &TimelineEvent,
+    text: Option<String>,
+) -> anyhow::Result<matrix_sdk::ruma::events::AnyMessageLikeEventContent> {
+    use matrix_sdk::ruma::events::AnyMessageLikeEventContent as C;
+    let Ok(AnySyncTimelineEvent::MessageLike(ev)) = ev.raw().deserialize() else {
+        anyhow::bail!(t("This message can't be forwarded"));
+    };
+    Ok(match ev {
+        AnySyncMessageLikeEvent::RoomMessage(SyncMessageLikeEvent::Original(m)) => {
+            let msgtype = match (text, m.content.msgtype) {
+                // 編集された文字のメッセージは、今の本文を送る
+                (Some(t), MessageType::Text(_)) => MessageType::text_plain(t),
+                (_, MessageType::VerificationRequest(_)) => anyhow::bail!(t("This message can't be forwarded")),
+                (_, other) => other,
+            };
+            let mut c = RoomMessageEventContent::new(msgtype);
+            c.mentions = Some(matrix_sdk::ruma::events::Mentions::new());
+            C::RoomMessage(c)
+        }
+        AnySyncMessageLikeEvent::Sticker(SyncMessageLikeEvent::Original(st)) => C::Sticker(st.content),
+        _ => anyhow::bail!(t("This message can't be forwarded")),
+    })
 }
 
 /// スペースの m.space.child を読み、中のルームを返す（via が空のものは削除済み）
@@ -3043,6 +3471,19 @@ fn timeline_to_msg(ev: &TimelineEvent) -> Option<Msg> {
         AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::Sticker(SyncMessageLikeEvent::Original(st))) => {
             sticker_msg(event_id, sender_id, ts, &st.content, trust)
         }
+        AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::UnstablePollStart(SyncMessageLikeEvent::Original(p))) => {
+            poll_msg(event_id, sender_id, ts, &p.content, trust)
+        }
+        AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::UnstablePollResponse(SyncMessageLikeEvent::Original(p))) => {
+            let mut m = Msg::new(event_id, sender_id, ts, String::new(), trust);
+            m.vote = Some((p.content.relates_to.event_id.clone(), p.content.poll_response.answers.clone()));
+            m
+        }
+        AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::UnstablePollEnd(SyncMessageLikeEvent::Original(p))) => {
+            let mut m = Msg::new(event_id, sender_id, ts, String::new(), trust);
+            m.ends_poll = Some(p.content.relates_to.event_id.clone());
+            m
+        }
         AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomEncrypted(_)) => {
             Msg::new(event_id, sender_id, ts, if untrusted { UTD_UNTRUSTED } else { UTD }.into(), trust)
         }
@@ -3062,6 +3503,7 @@ fn msg_of(
     let mut m = Msg::new(event_id, sender_id, ts, body_of(&content.msgtype), trust);
     m.media = media_of(&content.msgtype);
     m.emotes = emotes_of(&content.msgtype);
+    m.rich = rich_of(&content.msgtype);
     match &content.relates_to {
         Some(Relation::Reply(r)) => m.reply_to = Some(r.in_reply_to.event_id.clone()),
         Some(Relation::Thread(t)) => {
@@ -3071,6 +3513,7 @@ fn msg_of(
             m.edit_of = Some(r.event_id.clone());
             m.body = body_of(&r.new_content.msgtype);
             m.emotes = emotes_of(&r.new_content.msgtype);
+            m.rich = rich_of(&r.new_content.msgtype);
             m.media = None;
         }
         _ => {}
@@ -3079,6 +3522,46 @@ fn msg_of(
         m.body = strip_reply_fallback(&m.body);
     }
     m
+}
+
+/// 投票の開始（編集なら edit_of を立てて、新しい内容を入れる）
+fn poll_msg(
+    event_id: OwnedEventId,
+    sender_id: OwnedUserId,
+    ts: u64,
+    content: &matrix_sdk::ruma::events::poll::unstable_start::UnstablePollStartEventContent,
+    trust: Trust,
+) -> Msg {
+    use matrix_sdk::ruma::events::poll::{start::PollKind, unstable_start::UnstablePollStartEventContent as C};
+    let block = content.poll_start();
+    let mut m = Msg::new(event_id, sender_id, ts, block.question.text.clone(), trust);
+    if let C::Replacement(r) = content {
+        m.edit_of = Some(r.relates_to.event_id.clone());
+    }
+    m.poll = Some(Box::new(Poll {
+        question: block.question.text.clone(),
+        answers: block.answers.iter().map(|a| (a.id.clone(), a.text.clone())).collect(),
+        max: usize::try_from(u64::from(block.max_selections)).unwrap_or(1).max(1),
+        disclosed: block.kind != PollKind::Undisclosed,
+        votes: Default::default(),
+        ended: None,
+    }));
+    m
+}
+
+/// 本文の HTML を描画用に解釈する（書式が無ければ None）
+fn rich_of(m: &MessageType) -> Option<Arc<Vec<crate::richtext::Block>>> {
+    use matrix_sdk::ruma::events::room::message::MessageFormat;
+    let f = match m {
+        MessageType::Text(t) => t.formatted.as_ref(),
+        MessageType::Notice(t) => t.formatted.as_ref(),
+        _ => None,
+    }?;
+    if f.format != MessageFormat::Html {
+        return None;
+    }
+    let blocks = crate::richtext::parse(&f.body)?;
+    (!crate::richtext::is_plain(&blocks)).then(|| Arc::new(blocks))
 }
 
 /// 本文の HTML に入っているカスタム絵文字
@@ -3291,15 +3774,29 @@ async fn incoming_request(req: VerificationRequest, ui: Ui, verify: VerifyState)
     track_request(req, ui, verify).await;
 }
 
-/// 検証リクエストの状態を監視し、SAS（絵文字）へ進める
+/// 検証リクエストの状態を監視する。準備ができたら QR コードを出し（相手が読めるなら）、
+/// 出せなければ SAS（絵文字）へ進める
 async fn track_request(req: VerificationRequest, ui: Ui, verify: VerifyState) {
     *verify.request.lock().await = Some(req.clone());
     tokio::spawn(async move {
         let mut changes = req.changes();
+        let mut qr_shown = false;
         while let Some(state) = changes.next().await {
             match state {
                 VerificationRequestState::Ready { .. } => {
-                    // 自分から始めた場合は SAS を開始する
+                    // 相手の端末がカメラで読めるなら、こちらは QR コードを表示する
+                    let can_scan = req
+                        .their_supported_methods()
+                        .is_some_and(|m| m.contains(&matrix_sdk::ruma::events::key::verification::VerificationMethod::QrCodeScanV1));
+                    if can_scan && !qr_shown {
+                        match req.generate_qr_code().await {
+                            // 状態の変化（QrV1 への移行）として続きを受け取る
+                            Ok(Some(_)) => continue,
+                            Ok(None) => {}
+                            Err(e) => eprintln!("qr code: {e}"),
+                        }
+                    }
+                    // 自分から始めた場合は SAS を開始する（相手から来たときは相手が選ぶのを待つ）
                     if req.we_started() {
                         if let Err(e) = req.start_sas().await {
                             ui.send(Ev::Verify(VerifyUi::Cancelled(e.to_string())));
@@ -3307,9 +3804,16 @@ async fn track_request(req: VerificationRequest, ui: Ui, verify: VerifyState) {
                         }
                     }
                 }
-                VerificationRequestState::Transitioned {
-                    verification: Verification::SasV1(sas),
-                } => {
+                VerificationRequestState::Transitioned { verification: Verification::QrV1(qr) } => {
+                    if !qr_shown {
+                        qr_shown = true;
+                        // 絵文字に切り替えられるよう、リクエストの監視は続ける
+                        tokio::spawn(track_qr(qr, ui.clone(), verify.clone()));
+                    }
+                }
+                VerificationRequestState::Transitioned { verification: Verification::SasV1(sas) } => {
+                    // QR コードは使わなくなった
+                    *verify.qr.lock().await = None;
                     track_sas(sas, ui.clone(), verify.clone()).await;
                     break;
                 }
@@ -3323,6 +3827,48 @@ async fn track_request(req: VerificationRequest, ui: Ui, verify: VerifyState) {
         }
         *verify.request.lock().await = None;
     });
+}
+
+/// 同じ相手の端末との QR 検証か
+fn same_qr(a: &QrVerification, b: &QrVerification) -> bool {
+    a.other_user_id() == b.other_user_id() && a.other_device().device_id() == b.other_device().device_id()
+}
+
+/// QR コードでの検証：コードを表示し、相手が読み取ったら確認してもらう
+async fn track_qr(qr: QrVerification, ui: Ui, verify: VerifyState) {
+    let code = match qr.to_qr_code() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("qr code: {e}");
+            return;
+        }
+    };
+    let width = code.width();
+    let modules = code.to_colors().into_iter().map(|c| c == matrix_sdk_crypto::matrix_sdk_qrcode::qrcode::Color::Dark).collect();
+    *verify.qr.lock().await = Some(qr.clone());
+    ui.send(Ev::Verify(VerifyUi::Qr { modules, width }));
+    let mut changes = qr.changes();
+    while let Some(state) = changes.next().await {
+        match state {
+            QrVerificationState::Scanned => ui.send(Ev::Verify(VerifyUi::QrScanned)),
+            QrVerificationState::Done { .. } => {
+                ui.send(Ev::Verify(VerifyUi::Done));
+                break;
+            }
+            QrVerificationState::Cancelled(info) => {
+                // 絵文字に切り替えたときは、SAS の画面を消さない
+                if verify.qr.lock().await.as_ref().is_some_and(|q| same_qr(q, &qr)) {
+                    ui.send(Ev::Verify(VerifyUi::Cancelled(info.reason().to_string())));
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+    let mut g = verify.qr.lock().await;
+    if g.as_ref().is_some_and(|q| same_qr(q, &qr)) {
+        *g = None;
+    }
 }
 
 async fn track_sas(sas: SasVerification, ui: Ui, verify: VerifyState) {

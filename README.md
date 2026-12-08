@@ -21,7 +21,7 @@ Linux only for now. The interface is available in English and Japanese.
 
 ## Features
 
-- **End-to-end encryption** with device verification (emoji SAS), key backup and recovery keys
+- **End-to-end encryption** with device verification (QR code or emoji), key backup and recovery keys
 - **Invisible Cryptography (MSC4153)**: messages from devices their owner hasn't verified are hidden,
   and room keys are only shared with cross-signed devices
 - **Sign in with OAuth 2.0** (next-gen Matrix auth) or a password on older servers; **multiple accounts**
@@ -36,6 +36,11 @@ Linux only for now. The interface is available in English and Japanese.
 - **Low-metadata mode**: always offline presence, generic device name and user agent,
   no original file names, randomized send delay
 - Images, video and files (EXIF/XMP removed before sending), replies, edits, deletion
+- Formatted messages are displayed with their formatting (headings, bold, quotes, lists, code; external images are never loaded)
+- **Markdown** formatting (`**bold**`, `` `code` ``, quotes, lists; raw HTML is never sent as markup) and **@mentions** with completion from the room's members
+- **Invites**: join or decline, or decline and ignore the sender; **ignore users** (managed in Settings → Privacy)
+- **Polls** (📊 button next to the message box; open or closed results; vote, end), **pinned messages**, **forwarding** to another room (with a warning when the target isn't encrypted)
+- Per-room **drafts**, kept only in memory and wiped when the app locks
 - **Reactions** and **custom emoji / stickers (MSC2545 image packs)**
 - **Desktop notifications** for new messages while the app is running (content can be hidden; always hidden while locked)
 - **Unread counts** next to room names. What you've read is remembered only on this device; no read receipts are sent
@@ -56,15 +61,14 @@ Each file has a `.sha256` file next to it: `sha256sum -c <file>.sha256`
 **Debian / Ubuntu** (`.deb`, built on Ubuntu 24.04: needs glibc 2.39 or newer, e.g. Ubuntu 24.04+ or Debian 13+):
 
 ```sh
-sudo apt install ./ginzo_0.2.1-1_amd64.deb
+sudo apt install ./ginzo_0.3.0-1_amd64.deb
 ```
 
-**Binary** ([`ginzo-0.2.0-x86_64-linux.tar.gz`](https://github.com/gloomydog/ginZO/releases/tag/v0.2.0), built on Arch Linux with fat LTO;
-0.2.1 only changed packaging, so there is no new tarball): it needs **glibc 2.43 or newer** (e.g. current Arch Linux) and **SQLite 3** (`libsqlite3`).
+**Binary** ([`ginzo-0.3.0-x86_64-linux.tar.gz`](https://github.com/gloomydog/ginZO/releases/tag/v0.3.0), built on Arch Linux with fat LTO): it needs **glibc 2.43 or newer** (e.g. current Arch Linux) and **SQLite 3** (`libsqlite3`).
 
 ```sh
-tar xzf ginzo-0.2.0-x86_64-linux.tar.gz
-cd ginzo-0.2.0-x86_64-linux
+tar xzf ginzo-0.3.0-x86_64-linux.tar.gz
+cd ginzo-0.3.0-x86_64-linux
 ./ginzo
 # optional: add it to your application menu
 install -Dm755 ginzo ~/.local/bin/ginzo
@@ -104,12 +108,13 @@ To look at the interface without a server or any local data: `GINZO_DEMO=1 cargo
 
 ## Usage tips
 
-- Click a message to react or reply; right-click for copy, edit and delete
+- Click a message to react or reply; right-click for copy, forward, pin, edit, delete and ignore
+- Type `@` and a few letters to mention someone (↑↓ and Tab/Enter to pick)
 - Settings → Emoji: add your own emoji and stickers; type `:shortcode:` in a message to use them
 - Settings → Account: profile picture, display name, email and phone; Settings → Notifications: desktop notifications
 - Settings → Security → Export room keys; Settings → Devices: session ID and session key
 - Settings → Appearance → Language: English / 日本語
-- Commands: `/me`, `/join #room:server`, `/leave`, `/file`, `/verify`, `/lowmeta on|off`, `/help`
+- Commands: `/me`, `/join #room:server`, `/leave`, `/file`, `/poll question | option | option`, `/plain text`, `/verify`, `/lowmeta on|off`, `/help`
 
 ## Japanese / CJK input (IME)
 

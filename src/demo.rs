@@ -38,6 +38,7 @@ impl App {
             encrypted,
             is_space: false,
             children: Vec::new(),
+            pinned: Vec::new(),
         };
         let dev: OwnedRoomId = "!dev:example.org".try_into().unwrap();
         self.rooms = vec![
@@ -51,6 +52,7 @@ impl App {
                 encrypted: false,
                 is_space: true,
                 children: vec![room.clone(), dev.clone()],
+                pinned: Vec::new(),
             },
             RoomEntry {
                 id: "!friends:example.org".try_into().unwrap(),
@@ -58,6 +60,7 @@ impl App {
                 encrypted: false,
                 is_space: true,
                 children: Vec::new(),
+            pinned: Vec::new(),
             },
         ];
         // GINZO_DEMO=light / GINZO_DEMO=0.8 などで見た目を試せる
@@ -261,11 +264,109 @@ impl App {
         react(&mut custom, shiba, Some("shiba"), &[&bob]);
         msgs.push(custom);
         msgs.push(sticker);
+        // 書式付きメッセージの見本
+        let rich = |m: &mut Msg, html: &str| m.rich = crate::richtext::parse(html).map(Arc::new);
+        let mut fmt1 = msg(&alice, 45 * 1000, "Release notes", Trust::Verified, None);
+        rich(&mut fmt1, "<h3>Release notes</h3><ul><li><strong>Bold</strong>, <em>italic</em> and <del>old</del></li>\
+            <li>Run <code>cargo build --release</code></li><li>See https://example.org/notes</li></ul>\
+            <blockquote>Quoted text from the issue</blockquote>");
+        msgs.push(fmt1);
+        let mut fmt2 = msg(&me, 40 * 1000, "", Trust::Verified, None);
+        rich(&mut fmt2, "<a href=\"https://matrix.to/#/@alice:example.org\">Alice</a> <strong>太字</strong>も読めます\
+            <pre><code>fn main() {\n    println!(\"hi\");\n}\n</code></pre>");
+        msgs.push(fmt2);
+        // 投票の見本
+        let mut poll = msg(&alice, 30 * 1000, "Where should we have lunch?", Trust::Verified, None);
+        poll.poll = Some(Box::new(crate::backend::Poll {
+            question: "Where should we have lunch?".into(),
+            answers: vec![("a0".into(), "Ramen".into()), ("a1".into(), "Sushi".into()), ("a2".into(), "Curry".into())],
+            max: 1,
+            disclosed: true,
+            votes: [(&me, "a0"), (&bob, "a0"), (&alice, "a2")]
+                .into_iter()
+                .map(|(u, a)| (u.clone(), (now, vec![a.to_owned()])))
+                .collect(),
+            ended: None,
+        }));
+        msgs.push(poll.clone());
+        // ピン留めの見本
+        let pinned = vec![msgs[4].event_id.clone(), poll.event_id.clone()];
+        if let Some(r) = self.rooms.iter_mut().find(|r| r.id == room) {
+            r.pinned = pinned.clone();
+        }
+        self.pinned.insert(room.clone(), (pinned, Some(vec![poll.clone(), msgs[4].clone()])));
+        // 招待・無視・メンション候補の見本
+        use crate::backend::{InviteEntry, Member};
+        self.invites = vec![
+            InviteEntry {
+                id: "!design:example.org".try_into().unwrap(),
+                name: "Design review".into(),
+                inviter: Some(alice.clone()),
+                inviter_name: Some("Alice".into()),
+                is_space: false,
+                direct: false,
+            },
+            InviteEntry {
+                id: "!dm:spam.example".try_into().unwrap(),
+                name: "Free crypto!!!".into(),
+                inviter: Some("@promo:spam.example".try_into().unwrap()),
+                inviter_name: None,
+                is_space: false,
+                direct: true,
+            },
+        ];
+        self.ignored = vec!["@noisy:spam.example".try_into().unwrap()];
+        self.members.insert(
+            room.clone(),
+            vec![
+                Member { id: alice.clone(), name: "Alice".into() },
+                Member { id: bob.clone(), name: "Bob Smith".into() },
+                Member { id: "@alex:example.org".try_into().unwrap(), name: "Alex".into() },
+            ],
+        );
+        self.members_requested.insert(room.clone());
         let v = self.views.entry(room.clone()).or_default();
         v.history_requested = true;
         v.at_start = true;
         v.msgs = msgs;
         self.selected = Some(room.clone());
+        let opt = |k: &str| std::env::var("GINZO_DEMO").is_ok_and(|v| v.split(',').any(|x| x == k));
+        if opt("pinned") {
+            self.show_pinned = true;
+        }
+        if opt("mention") {
+            self.input = "Thanks @al".into();
+            let items = self.members[&room].iter().filter(|m| m.name.to_lowercase().contains("al")).cloned().collect();
+            self.mention = Some(crate::MentionPopup { at: 7, end: self.input.len(), items, sel: 0 });
+        }
+        if opt("forward") {
+            let id = self.views[&room].msgs[5].event_id.clone();
+            self.msg_act(crate::MsgAct::Forward(id));
+            if let Some(crate::Dialog::Forward { pick, .. }) = &mut self.dialog {
+                *pick = Some("!pub:example.org".try_into().unwrap());
+            }
+        }
+        if opt("newpoll") {
+            self.dialog = Some(crate::Dialog::NewPoll {
+                question: "Next meetup?".into(),
+                answers: vec!["Friday".into(), "Saturday".into(), String::new()],
+                disclosed: true,
+            });
+        }
+        if opt("ignore") {
+            self.confirm_ignore = Some(bob.clone());
+        }
+        if opt("qr") {
+            let code = matrix_sdk_crypto::matrix_sdk_qrcode::qrcode::QrCode::new(b"MATRIX demo verification code for screenshots")
+                .unwrap();
+            let width = code.width();
+            let modules = code
+                .to_colors()
+                .into_iter()
+                .map(|c| c == matrix_sdk_crypto::matrix_sdk_qrcode::qrcode::Color::Dark)
+                .collect();
+            self.verify = Some(crate::VerifyUi::Qr { modules, width });
+        }
         if std::env::var("GINZO_DEMO").is_ok_and(|v| v.contains("reply")) {
             let id = self.views[&room].msgs[8].event_id.clone();
             self.msg_act(crate::MsgAct::Reply(id));
