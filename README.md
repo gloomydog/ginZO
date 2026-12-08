@@ -6,7 +6,11 @@ A privacy-focused desktop client for [Matrix](https://matrix.org), written in Ru
 [matrix-rust-sdk](https://github.com/matrix-org/matrix-rust-sdk) and [egui](https://github.com/emilk/egui).
 Linux only for now. The interface is available in English and Japanese.
 
-![ginZO](assets/icon-256.png)
+> [!WARNING]
+> **ginZO is alpha software.** Expect bugs and breaking changes, including to local storage.
+> Don't rely on it as your only Matrix client, and keep your recovery key somewhere safe.
+
+<img src="assets/icon.svg" alt="ginZO" width="256">
 
 ## Screenshots
 
