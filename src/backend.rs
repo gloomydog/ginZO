@@ -389,6 +389,8 @@ pub enum Ev {
     Security { lock: bool, duress: bool, keyring: bool, duress_remote: bool },
     /// ロック解除の結果
     LockChecked(bool),
+    /// OS の画面がロックされた・スリープに入る
+    ScreenLocked,
     /// 作成した回復キー（一度だけ表示する）
     RecoveryKey(Zeroizing<String>),
     Devices(Vec<DeviceRow>),
@@ -471,7 +473,7 @@ struct VerifyState {
     sas: Arc<Mutex<Option<SasVerification>>>,
 }
 
-fn data_dir() -> PathBuf {
+pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
@@ -480,7 +482,7 @@ fn data_dir() -> PathBuf {
 }
 
 /// 改名前（matrix-gui）のデータがあれば、新しい場所へ移す
-fn migrate_old_data_dir() {
+pub fn migrate_old_data_dir() {
     let new = data_dir();
     let Some(parent) = new.parent() else { return };
     let old = parent.join("matrix-gui");
@@ -518,6 +520,22 @@ fn save_vault(v: &Vault) -> anyhow::Result<()> {
     secure::private_dir(&data_dir())?;
     secure::private_write(&vault_file(), serde_json::to_string(v)?.as_bytes())?;
     Ok(())
+}
+
+/// 古い鍵導出（PBKDF2）で包まれた保管庫を Argon2id で包み直して保存する
+fn upgrade_vault(vault: &mut Vault, u: &Unlocked, pass: &str, ui: &Ui) {
+    match vault.upgrade_wrap(u, pass) {
+        Ok(true) => {
+            if let Err(e) = save_vault(vault) {
+                eprintln!("upgrade vault: {e}");
+            }
+        }
+        Ok(false) => {}
+        Err(e) => eprintln!("upgrade vault: {e}"),
+    }
+    if vault.duress_outdated() {
+        ui.send(Ev::Status(t("Please set your duress passphrase again to upgrade its protection.").into()));
+    }
 }
 
 /// ロック解除済みの保管庫
@@ -699,7 +717,7 @@ fn save_settings(s: &Settings) -> anyhow::Result<()> {
 
 
 /// 開いたメディアの一時置き場。$XDG_RUNTIME_DIR は tmpfs で本人専用、OS のログアウトで消える
-fn media_dir() -> PathBuf {
+pub fn media_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from))
@@ -903,6 +921,10 @@ pub async fn run(
     }
     let verify = VerifyState::default();
     migrate_old_data_dir();
+    {
+        let ui = ui.clone();
+        crate::screenlock::watch(move || ui.send(Ev::ScreenLocked));
+    }
     let mut settings = load_settings();
     i18n::set_language(settings.language);
     ui.send(Ev::Settings(settings.clone()));
@@ -1049,9 +1071,10 @@ pub async fn run(
                     switch_to(&dir, &mut sessions, &ui, &vs).await;
                 }
                 Cmd::Unlock { passphrase } => {
-                    if let Some(vault) = load_vault()? {
+                    if let Some(mut vault) = load_vault()? {
                         match vault.unlock(&passphrase) {
                             Ok(u) => {
+                                upgrade_vault(&mut vault, &u, &passphrase, &ui);
                                 *vs.lock().unwrap() = Some(VaultState { vault, u });
                                 open_all(&vs, &mut sessions, &ui, &verify, &settings).await;
                             }
@@ -1460,6 +1483,10 @@ pub async fn run(
                             return;
                         };
                         let path = file.path().to_path_buf();
+                        if let Err(e) = crate::sandbox::check_save_path(&path) {
+                            ui.send(Ev::Status(i18n::tf("Error: could not export keys: {}", &[&e])));
+                            return;
+                        }
                         ui.send(Ev::Status(t("Exporting keys…").into()));
                         match c.encryption().export_room_keys(path.clone(), &passphrase, |_| true).await {
                             Ok(()) => {
@@ -2212,7 +2239,9 @@ async fn startup(ui: &Ui, _settings: &Settings, vs: &SharedVault) -> anyhow::Res
         return match vault.key_source {
             KeySource::Keyring => {
                 let pass = keyring_pass().await?;
+                let mut vault = vault;
                 let u = vault.unlock(&pass)?;
+                upgrade_vault(&mut vault, &u, &pass, ui);
                 *vs.lock().unwrap() = Some(VaultState { vault, u });
                 Ok(true)
             }
@@ -2941,7 +2970,7 @@ async fn open_media(c: &Client, ui: &Ui, m: &Media) -> anyhow::Result<()> {
         .unwrap_or_else(|| "file".into());
     let path = dir.join(format!("{stem}.{ext}"));
     secure::private_write(&path, &data)?;
-    std::process::Command::new("xdg-open").arg(&path).spawn()?;
+    crate::sandbox::open_file(&path)?;
     ui.send(Ev::Status(i18n::tf("Opened {}", &[&m.filename])));
     Ok(())
 }
@@ -2955,6 +2984,7 @@ async fn save_media(c: &Client, ui: &Ui, m: &Media) -> anyhow::Result<()> {
     else {
         return Ok(());
     };
+    crate::sandbox::check_save_path(file.path())?;
     let data = download(c, ui, m).await?;
     tokio::fs::write(file.path(), data).await?;
     ui.send(Ev::Status(i18n::tf("Saved to {}", &[&file.path().display()])));

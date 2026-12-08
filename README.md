@@ -28,7 +28,10 @@ Linux only for now. The interface is available in English and Japanese.
 - **Simplified Sliding Sync (MSC4186)** for fast startup, with classic `/sync` as a fallback
 - **Post-quantum TLS**: X25519MLKEM768 hybrid key exchange is preferred and can be required
 - **Encrypted local storage**: keys, messages and media cache are encrypted; the key lives in the system keyring
-  or behind a startup passphrase, with auto-lock
+  or behind a startup passphrase, with auto-lock (also when the screen locks or the computer goes to sleep)
+- **Hardened process**: the startup passphrase is stretched with Argon2id (64 MiB); core dumps and
+  `ptrace` are disabled; a **Landlock sandbox** limits writes to ginZO's own data, caches, `/tmp` and your
+  Downloads/Documents/Pictures/Videos/Music/Desktop folders, and blocks running programs outside `/usr`
 - **Duress passphrase**: unlocking with it silently wipes local data and signs the device out on the server
 - **Low-metadata mode**: always offline presence, generic device name and user agent,
   no original file names, randomized send delay
@@ -36,7 +39,9 @@ Linux only for now. The interface is available in English and Japanese.
 - **Reactions** and **custom emoji / stickers (MSC2545 image packs)**
 - **Desktop notifications** for new messages while the app is running (content can be hidden; always hidden while locked)
 - **Unread counts** next to room names. What you've read is remembered only on this device; no read receipts are sent
-- Clickable `http(s)` links in messages
+- Clickable `http(s)` links in messages. Before opening, a dialog shows the real destination
+  (international domains as punycode, `user@host` tricks revealed, a warning for plain `http`)
+- Copy and paste with other apps. A copied recovery key is kept out of clipboard history and cleared after 30 seconds
 - **Account settings**: profile picture, display name, email addresses and phone numbers
   (on servers that delegate accounts to OAuth/MAS, such as matrix.org, the server's account page is opened instead)
 - **Encryption details**: this device's session ID and session key (fingerprint) for manual verification,
@@ -137,6 +142,10 @@ Local data is stored in `~/.local/share/ginzo/` (encrypted). Media you open is w
 ## Security
 
 See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
+
+Because of the Landlock sandbox, files can only be saved into the folders listed above. Links and media are
+opened by a small helper process started before the sandbox, which checks every request again.
+To run without the sandbox (for troubleshooting), start ginZO with `GINZO_NO_SANDBOX=1`.
 
 ## License
 

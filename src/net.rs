@@ -32,6 +32,9 @@ pub struct Settings {
     /// 操作が無いときに自動でロックするまでの分数（0 で無効）
     #[serde(default = "default_auto_lock")]
     pub auto_lock_mins: u32,
+    /// OS の画面ロック・スリープと一緒にロックする
+    #[serde(default = "yes")]
+    pub lock_with_screen: bool,
     /// UI の言語
     #[serde(default)]
     pub language: crate::i18n::Language,
@@ -57,7 +60,7 @@ fn full_opacity() -> f32 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { low_metadata: false, strict_pq: false, theme: Theme::System, opacity: 1.0, auto_lock_mins: default_auto_lock(), language: Default::default(), notifications: true, notify_preview: true }
+        Self { low_metadata: false, strict_pq: false, theme: Theme::System, opacity: 1.0, auto_lock_mins: default_auto_lock(), lock_with_screen: true, language: Default::default(), notifications: true, notify_preview: true }
     }
 }
 

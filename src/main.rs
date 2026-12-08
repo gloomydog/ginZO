@@ -5,6 +5,8 @@ mod demo;
 mod emoji;
 mod i18n;
 mod net;
+mod sandbox;
+mod screenlock;
 mod secure;
 mod vault;
 mod widgets;
@@ -38,6 +40,21 @@ pub(crate) fn desktop_id() -> &'static str {
 const APP_NAME: &str = "ginZO";
 
 fn main() -> eframe::Result {
+    // 外部アプリ（ブラウザ・画像ビューア）を起動する係として呼ばれたとき
+    if std::env::args_os().nth(1).is_some_and(|a| a == sandbox::OPENER_ARG) {
+        sandbox::opener_main();
+        return Ok(());
+    }
+    // スレッドを作る前に：コアダンプ禁止 → 起動係を起こす → Landlock でファイルアクセスを制限
+    sandbox::harden_process();
+    if std::env::var_os("GINZO_DEMO").is_none() {
+        backend::migrate_old_data_dir();
+        if let Err(e) = secure::private_dir(&backend::data_dir()) {
+            eprintln!("data dir: {e}");
+        }
+        sandbox::start_opener();
+        sandbox::restrict();
+    }
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1100.0, 760.0])
@@ -519,6 +536,8 @@ struct App {
     copy: Option<String>,
     duress_remote: bool,
     lock_requested: bool,
+    /// 開く前に確認しているリンク
+    pending_link: Option<String>,
     /// ロック中（会話の表示データは消してある）
     locked: bool,
     last_activity: f64,
@@ -633,6 +652,7 @@ impl App {
             copy: None,
             duress_remote: false,
             lock_requested: false,
+            pending_link: None,
             locked: false,
             last_activity: 0.0,
             unlock_pass: String::new(),
@@ -712,6 +732,7 @@ impl App {
         self.reply_to = None;
         self.editing = None;
         self.confirm_delete = None;
+        self.pending_link = None;
         self.show_settings = false;
         self.show_alerts = false;
         self.show_help = false;
@@ -836,6 +857,70 @@ impl App {
         }
     }
 
+    /// メッセージ中のリンクを開く前に、本当の行き先（ホスト名）を見せて確認する
+    fn link_modal(&mut self, ctx: &egui::Context) {
+        if let Some(u) = ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::unique(PENDING_LINK))) {
+            self.pending_link = Some(u);
+        }
+        let Some(raw) = self.pending_link.clone() else { return };
+        let Some(dest) = LinkDest::new(&raw) else {
+            self.pending_link = None;
+            self.status = t("Error: this link can't be opened").into();
+            return;
+        };
+        let mut close = false;
+        let warn = egui::Color32::from_rgb(230, 150, 40);
+        let resp = egui::Modal::new(egui::Id::unique("link_modal")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading(t("Open this link?"));
+            ui.add_space(6.0);
+            ui.weak(t("This link goes to:"));
+            ui.label(egui::RichText::new(&dest.host).monospace().size(18.0).strong());
+            if let Some(shown) = &dest.shown_host {
+                ui.weak(tf("(shown in the message as {})", &[shown]));
+            }
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(ui.visuals().extreme_bg_color)
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(egui::RichText::new(&dest.url).monospace().small()).wrap());
+                });
+            if dest.idn {
+                ui.add_space(4.0);
+                ui.colored_label(
+                    warn,
+                    t("⚠ This address uses international characters, which can imitate other sites. Check it carefully."),
+                );
+            }
+            if dest.http {
+                ui.add_space(4.0);
+                ui.colored_label(warn, t("⚠ This link is not encrypted (http)."));
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button(t("Open")).clicked() {
+                    if let Err(e) = secure::open_link(&dest.url) {
+                        self.status = tf("Error: {}", &[&e]);
+                    }
+                    close = true;
+                }
+                if ui.button(t("Copy link")).clicked() {
+                    ui.ctx().copy_text(dest.url.clone());
+                    close = true;
+                }
+                if ui.button(t("Cancel")).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close || resp.should_close() {
+            self.pending_link = None;
+        }
+    }
+
     fn recovery_key_modal(&mut self, ctx: &egui::Context) {
         let Some(key) = self.new_recovery_key.clone() else { return };
         let mut done = false;
@@ -863,8 +948,21 @@ impl App {
                 });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button(t("⎘ Copy")).on_hover_text("Clipboard history may keep a copy").clicked() {
-                    ui.ctx().copy_text(key.to_string());
+                if ui
+                    .button(t("⎘ Copy"))
+                    .on_hover_text(tf("Not kept in clipboard history. Cleared after {} seconds", &[&secure::SECRET_CLIP_SECS]))
+                    .clicked()
+                {
+                    match secure::copy_secret(&key) {
+                        Ok(()) => {
+                            self.status = tf("Recovery key copied. The clipboard will be cleared in {} seconds", &[&secure::SECRET_CLIP_SECS]);
+                        }
+                        // システムのクリップボードが使えないとき（アプリ内だけでも貼れるように）
+                        Err(e) => {
+                            eprintln!("{e}");
+                            ui.ctx().copy_text(key.to_string());
+                        }
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(t("I've saved it")).clicked() {
@@ -1043,6 +1141,11 @@ impl App {
             }
             Ev::RoomAvatar { room, avatar } => {
                 self.room_avatars.insert(room, avatar);
+            }
+            Ev::ScreenLocked => {
+                if self.settings.lock_with_screen && self.can_lock() {
+                    self.lock_requested = true;
+                }
             }
             Ev::LockChecked(ok) => {
                 self.unlocking = false;
@@ -2155,6 +2258,14 @@ impl App {
                                                         }
                                                     });
                                             });
+                                        },
+                                    );
+                                    widgets::setting_row(
+                                        ui,
+                                        t("Lock with the screen"),
+                                        t("Also lock ginZO when your computer's screen locks or it goes to sleep."),
+                                        |ui| {
+                                            ui.add_enabled(lock, egui::Checkbox::without_text(&mut new_settings.lock_with_screen));
                                         },
                                     );
                                     if lock {
@@ -3861,6 +3972,47 @@ fn find_links(s: &str) -> Vec<std::ops::Range<usize>> {
 }
 
 /// リンクを押せる文章。リンクが無ければ普通のラベル
+/// クリックされたリンクを App に渡すための egui の一時データのキー
+const PENDING_LINK: &str = "pending_link";
+
+/// リンクの本当の行き先
+struct LinkDest {
+    /// 正規化した URL（国際化ドメインは punycode）
+    url: String,
+    /// 接続先のホスト（punycode）
+    host: String,
+    /// メッセージ上の見た目のホストが実際と違うとき、その見た目
+    shown_host: Option<String>,
+    /// 国際化ドメイン（似た文字で別のサイトに見せかけられる）
+    idn: bool,
+    http: bool,
+}
+
+impl LinkDest {
+    fn new(raw: &str) -> Option<Self> {
+        let u = sandbox::check_url(raw).ok()?;
+        let host = u.host_str()?.to_owned();
+        // 見た目のホスト：scheme:// の後ろから、/ ? # までの部分。user@ や :port は除く
+        let after = raw.split_once("://").map_or(raw, |(_, r)| r);
+        let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+        let shown = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let shown = shown.strip_prefix('[').map_or_else(
+            || shown.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(shown, |(h, _)| h),
+            |v6| v6.split(']').next().unwrap_or(v6),
+        );
+        let shown = shown.trim_end_matches('.').to_lowercase();
+        let host_cmp = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+        let differs = shown != host_cmp || authority.contains('@');
+        Some(Self {
+            url: u.to_string(),
+            idn: host.split('.').any(|l| l.starts_with("xn--")),
+            http: u.scheme() == "http",
+            shown_host: differs.then(|| if authority.contains('@') { authority.to_owned() } else { shown }),
+            host,
+        })
+    }
+}
+
 fn link_text(ui: &mut egui::Ui, text: &str) {
     let links = find_links(text);
     if links.is_empty() {
@@ -3920,9 +4072,8 @@ fn link_text(ui: &mut egui::Ui, text: &str) {
     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     let resp = resp.on_hover_text_at_pointer(url);
     if resp.clicked() {
-        if let Err(e) = secure::open_link(url) {
-            eprintln!("open link: {e}");
-        }
+        // すぐには開かず、行き先を確認するダイアログを出す（App::link_modal）
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(PENDING_LINK), url.to_owned()));
     }
 }
 
@@ -4317,6 +4468,7 @@ impl eframe::App for App {
                     self.shortcuts(&ctx);
                     self.main_ui(ui);
                     self.recovery_key_modal(&ctx);
+                    self.link_modal(&ctx);
                     self.verify_prompt(&ctx);
                     self.remove_device_modal(&ctx);
                 }
@@ -4327,7 +4479,32 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod link_tests {
-    use super::find_links;
+    use super::{LinkDest, find_links};
+
+    #[test]
+    fn link_destination() {
+        let d = LinkDest::new("https://example.org/a?b").unwrap();
+        assert_eq!(d.host, "example.org");
+        assert!(d.shown_host.is_none() && !d.idn && !d.http);
+
+        // 国際化ドメインは punycode で見せる
+        let d = LinkDest::new("https://аррӏе.com/").unwrap();
+        assert!(d.idn && d.host.starts_with("xn--"));
+        assert_eq!(d.shown_host.as_deref(), Some("аррӏе.com"));
+
+        // user@ で別のサイトに見せかけるリンク
+        let d = LinkDest::new("https://paypal.com@evil.example/login").unwrap();
+        assert_eq!(d.host, "evil.example");
+        assert!(d.shown_host.is_some());
+
+        // ポート・大文字・IPv6 は「違う」扱いにしない
+        assert!(LinkDest::new("http://Example.ORG:8080/").unwrap().shown_host.is_none());
+        assert!(LinkDest::new("http://example.org:8080/").unwrap().http);
+        assert!(LinkDest::new("https://[::1]:8448/").unwrap().shown_host.is_none());
+
+        assert!(LinkDest::new("file:///etc/passwd").is_none());
+        assert!(LinkDest::new("javascript:alert(1)").is_none());
+    }
 
     fn urls(s: &str) -> Vec<&str> {
         find_links(s).into_iter().map(|r| &s[r]).collect()

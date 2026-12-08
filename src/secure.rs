@@ -308,6 +308,41 @@ pub fn preview_ok(data: &[u8]) -> bool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// クリップボード（秘密の値）
+// ---------------------------------------------------------------------------
+
+/// 秘密をクリップボードに置いておく時間
+pub const SECRET_CLIP_SECS: u64 = 30;
+
+/// 回復キーなどの秘密をクリップボードに入れる。
+/// クリップボード履歴（Klipper など）に残さないよう印を付け、
+/// SECRET_CLIP_SECS 秒後にまだ同じ中身なら消す（その間に別のものをコピーしていれば触らない）
+pub fn copy_secret(text: &str) -> anyhow::Result<()> {
+    use arboard::SetExtLinux;
+    let secret = Zeroizing::new(text.to_owned());
+    let (tx, rx) = std::sync::mpsc::channel();
+    // X11 ではクリップボードを持つ Clipboard を生かしておく必要があるので、消すまでこのスレッドが持つ
+    std::thread::spawn(move || {
+        let mut cb = match arboard::Clipboard::new()
+            .and_then(|mut cb| cb.set().exclude_from_history().text(secret.as_str()).map(|_| cb))
+        {
+            Ok(cb) => cb,
+            Err(e) => {
+                let _ = tx.send(Err(e));
+                return;
+            }
+        };
+        let _ = tx.send(Ok(()));
+        std::thread::sleep(std::time::Duration::from_secs(SECRET_CLIP_SECS));
+        let still = cb.get_text().map(Zeroizing::new).is_ok_and(|t| *t == *secret);
+        if still {
+            let _ = cb.clear();
+        }
+    });
+    rx.recv()?.map_err(|e| anyhow::anyhow!("clipboard: {e}"))
+}
+
 /// サーバーから来た URL をブラウザで開く。https（と手元の http://localhost）以外は開かない
 /// （file:// や独自スキームのハンドラーを起動させないため）
 pub fn open_url(url: &str) -> anyhow::Result<()> {
@@ -316,18 +351,12 @@ pub fn open_url(url: &str) -> anyhow::Result<()> {
     if !(u.scheme() == "https" || (u.scheme() == "http" && local)) {
         anyhow::bail!("refusing to open a non-https link");
     }
-    std::process::Command::new("xdg-open").arg(u.as_str()).spawn()?;
-    Ok(())
+    crate::sandbox::open_url(u.as_str())
 }
 
 /// メッセージ中のリンクをブラウザで開く。http と https だけ（file:// などは開かない）
 pub fn open_link(url: &str) -> anyhow::Result<()> {
-    let u = matrix_sdk::reqwest::Url::parse(url)?;
-    if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
-        anyhow::bail!("refusing to open this link");
-    }
-    std::process::Command::new("xdg-open").arg(u.as_str()).spawn()?;
-    Ok(())
+    crate::sandbox::open_url(url)
 }
 
 /// パス区切りや制御文字を除いた安全なファイル名
@@ -351,17 +380,44 @@ pub fn private_dir(p: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// 本人だけが読めるファイルを書く
+/// 本人だけが読めるファイルを書く。
+/// 同じディレクトリの一時ファイルに書いてディスクへ確実に書き出し、rename で置き換える
+/// （途中でクラッシュや停電があっても、古い中身か新しい中身のどちらかが必ず残る）
 pub fn private_write(p: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = p.file_name().ok_or(std::io::Error::other("no file name"))?;
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let tmp = dir.join(format!(
+        ".{}.{}.tmp",
+        name.to_string_lossy(),
+        rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    ));
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    // create_new：既存のファイルやシンボリックリンクを上書きしない
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(p)?.write_all(data)
+    let result = (|| {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, p)?;
+        // rename 自体もディスクに残るよう、ディレクトリも同期する
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -421,6 +477,36 @@ mod tests {
             image::metadata::Orientation::from_exif_chunk(&out),
             Some(image::metadata::Orientation::Rotate90)
         );
+    }
+
+    /// 本物のクリップボードを使うので通常は実行しない: cargo test -- --ignored secret_clipboard
+    #[test]
+    #[ignore]
+    fn secret_clipboard_is_cleared() {
+        let secret = format!("EsTest-{}", random_ms(0, u64::MAX));
+        copy_secret(&secret).unwrap();
+        let mut cb = arboard::Clipboard::new().unwrap();
+        assert_eq!(cb.get_text().unwrap(), secret);
+        std::thread::sleep(std::time::Duration::from_secs(SECRET_CLIP_SECS + 2));
+        assert_ne!(cb.get_text().unwrap_or_default(), secret);
+    }
+
+    #[test]
+    fn private_write_replaces_atomically() {
+        let dir = std::env::temp_dir().join(format!("ginzo-test-{}", random_ms(0, u64::MAX)));
+        private_dir(&dir).unwrap();
+        let p = dir.join("vault.json");
+        private_write(&p, b"old").unwrap();
+        private_write(&p, b"new").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // 一時ファイルが残っていない
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

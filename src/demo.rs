@@ -110,6 +110,10 @@ impl App {
             if v.contains("locked") {
                 self.locked = true;
             }
+            if v.contains("link") {
+                // 見た目と行き先が違う、国際化ドメインの http リンク
+                self.pending_link = Some("http://pаypal.com@xn--pypal-4ve.example/login".into());
+            }
             if v.contains("newkey") {
                 self.new_recovery_key = Some(zeroize::Zeroizing::new("EsTj 3yST y93F SLpB jJsz eAXc 2XzA ygD3 w69H fGaN TKBj jXEd".into()));
             }
