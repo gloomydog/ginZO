@@ -50,15 +50,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
+      # Ubuntu の flatpak-builder は古く appstream compose で落ちるので、Flathub の org.flatpak.Builder を使う
       - name: Install flatpak-builder
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder
+          sudo apt-get install -y --no-install-recommends flatpak
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub org.flatpak.Builder
       - name: Build .flatpak
         run: |
-          flatpak-builder --user --disable-rofiles-fuse --install-deps-from=flathub \
-            --force-clean --repo=repo build-flatpak flatpak/io.github.gloomydog.ginZO.yml
+          flatpak run --command=flatpak-builder org.flatpak.Builder --user --disable-rofiles-fuse \
+            --install-deps-from=flathub --force-clean --repo=repo \
+            build-flatpak flatpak/io.github.gloomydog.ginZO.yml
           V="${TAG#v}"
           flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
             repo "ginzo-$V-x86_64.flatpak" io.github.gloomydog.ginZO
