@@ -21,13 +21,6 @@ Matrix 用のデスクトップクライアント（Linux）。エンドツー�
 x86_64 Linux 用のパッケージを [Releases](https://github.com/gloomydog/ginZO/releases/latest) に置いています。
 どのファイルにも `.sha256` が付いているので、`sha256sum -c <ファイル名>.sha256` で確認できる。
 
-**Flatpak**（ディストリビューションを問わない。Freedesktop ランタイムは Flathub から取得）
-```sh
-flatpak install --user ./ginzo-0.2.1-x86_64.flatpak
-flatpak run io.github.gloomydog.ginZO
-```
-Flatpak 版のデータと鍵は、Flatpak でない版とは別（`~/.var/app/io.github.gloomydog.ginZO/`）。
-
 **Debian / Ubuntu**（`.deb`。Ubuntu 24.04 でビルドしたので glibc 2.39 以上が必要：Ubuntu 24.04 以降、Debian 13 以降など）
 ```sh
 sudo apt install ./ginzo_0.2.1-1_amd64.deb

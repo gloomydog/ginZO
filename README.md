@@ -48,15 +48,6 @@ Linux only for now. The interface is available in English and Japanese.
 Prebuilt packages for x86_64 Linux are on the [Releases page](https://github.com/gloomydog/ginZO/releases/latest).
 Each file has a `.sha256` file next to it: `sha256sum -c <file>.sha256`
 
-**Flatpak** (any distribution; the Freedesktop runtime is fetched from Flathub):
-
-```sh
-flatpak install --user ./ginzo-0.2.1-x86_64.flatpak
-flatpak run io.github.gloomydog.ginZO
-```
-
-Data and keys inside the Flatpak are separate from a non-Flatpak install (`~/.var/app/io.github.gloomydog.ginZO/`).
-
 **Debian / Ubuntu** (`.deb`, built on Ubuntu 24.04: needs glibc 2.39 or newer, e.g. Ubuntu 24.04+ or Debian 13+):
 
 ```sh
