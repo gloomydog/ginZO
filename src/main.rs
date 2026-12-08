@@ -27,6 +27,13 @@ use zeroize::{Zeroize, Zeroizing};
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
 /// デスクトップの .desktop ファイル（ginzo.desktop）と合わせる ID
 const APP_ID: &str = "ginzo";
+
+/// ウィンドウ・通知に使うデスクトップ ID。Flatpak の中では .desktop が
+/// アプリ ID（io.github.gloomydog.ginZO）の名前で入るので、FLATPAK_ID に合わせる
+pub(crate) fn desktop_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| std::env::var("FLATPAK_ID").unwrap_or_else(|_| APP_ID.to_owned()))
+}
 /// 画面に出すアプリ名
 const APP_NAME: &str = "ginZO";
 
@@ -35,7 +42,7 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1100.0, 760.0])
         .with_min_inner_size([640.0, 420.0])
-        .with_app_id(APP_ID)
+        .with_app_id(desktop_id())
         .with_transparent(true);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON_PNG) {
         viewport = viewport.with_icon(Arc::new(icon));

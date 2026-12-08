@@ -18,11 +18,23 @@ Matrix 用のデスクトップクライアント（Linux）。エンドツー�
 </p>
 
 ## ダウンロード
-x86_64 Linux 用のビルド済みバイナリを [Releases](https://github.com/gloomydog/ginZO/releases/latest) に置いています
-（`ginzo-<バージョン>-x86_64-linux.tar.gz`、fat LTO でビルド）。
-- **glibc 2.43 以上**（今の Arch Linux など）と **SQLite 3**（libsqlite3）が必要。古いディストリビューションでは下の手順でソースからビルドしてください
-- ダウンロードしたファイルは `.sha256` で確認できる：`sha256sum -c ginzo-*.tar.gz.sha256`
+x86_64 Linux 用のパッケージを [Releases](https://github.com/gloomydog/ginZO/releases/latest) に置いています。
+どのファイルにも `.sha256` が付いているので、`sha256sum -c <ファイル名>.sha256` で確認できる。
 
+**Flatpak**（ディストリビューションを問わない。Freedesktop ランタイムは Flathub から取得）
+```sh
+flatpak install --user ./ginzo-0.2.1-x86_64.flatpak
+flatpak run io.github.gloomydog.ginZO
+```
+Flatpak 版のデータと鍵は、Flatpak でない版とは別（`~/.var/app/io.github.gloomydog.ginZO/`）。
+
+**Debian / Ubuntu**（`.deb`。Ubuntu 24.04 でビルドしたので glibc 2.39 以上が必要：Ubuntu 24.04 以降、Debian 13 以降など）
+```sh
+sudo apt install ./ginzo_0.2.1-1_amd64.deb
+```
+
+**バイナリ**（[`ginzo-0.2.0-x86_64-linux.tar.gz`](https://github.com/gloomydog/ginZO/releases/tag/v0.2.0)。Arch Linux で fat LTO ビルド。0.2.1 はパッケージの追加だけなので tar.gz は 0.2.0 のまま）
+**glibc 2.43 以上**（今の Arch Linux など）と **SQLite 3**（libsqlite3）が必要。
 ```sh
 tar xzf ginzo-0.2.0-x86_64-linux.tar.gz
 cd ginzo-0.2.0-x86_64-linux
@@ -32,6 +44,8 @@ install -Dm755 ginzo ~/.local/bin/ginzo
 install -Dm644 ginzo.png ~/.local/share/icons/hicolor/256x256/apps/ginzo.png
 install -Dm644 ginzo.desktop ~/.local/share/applications/ginzo.desktop
 ```
+
+それ以外の環境では、下の手順でソースからビルドしてください。
 
 ## 必要なもの
 - Rust (rustup) 1.96以上（rustup update で更新）

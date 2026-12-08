@@ -1,0 +1,47 @@
+# 自前配布用の Flatpak マニフェスト（GitHub Releases の .flatpak を作る）。
+# Flathub 用ではない：ビルド中にネットワークで crate を取ってくる。
+# ローカルで試す:
+#   flatpak-builder --user --install --force-clean --install-deps-from=flathub build-flatpak flatpak/io.github.gloomydog.ginZO.yml
+id: io.github.gloomydog.ginZO
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: ginzo
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # 鍵をシステムのキーリング（Secret Service）に置く
+  - --talk-name=org.freedesktop.secrets
+  # デスクトップ通知
+  - --talk-name=org.freedesktop.Notifications
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/ginzo/cargo
+modules:
+  - name: ginzo
+    buildsystem: simple
+    build-options:
+      build-args:
+        - --share=network
+    build-commands:
+      - cargo build --profile dist --locked
+      - install -Dm755 target/dist/ginzo /app/bin/ginzo
+      - install -Dm644 assets/icon.svg /app/share/icons/hicolor/scalable/apps/io.github.gloomydog.ginZO.svg
+      - install -Dm644 assets/icon-256.png /app/share/icons/hicolor/256x256/apps/io.github.gloomydog.ginZO.png
+      - sed -e 's/^Icon=.*/Icon=io.github.gloomydog.ginZO/' -e 's/^StartupWMClass=.*/StartupWMClass=io.github.gloomydog.ginZO/' assets/ginzo.desktop > io.github.gloomydog.ginZO.desktop
+      - install -Dm644 io.github.gloomydog.ginZO.desktop /app/share/applications/io.github.gloomydog.ginZO.desktop
+      - install -Dm644 assets/io.github.gloomydog.ginZO.metainfo.xml /app/share/metainfo/io.github.gloomydog.ginZO.metainfo.xml
+      - install -Dm644 LICENSE /app/share/licenses/io.github.gloomydog.ginZO/LICENSE
+    sources:
+      - type: dir
+        path: ..
+        skip:
+          - target
+          - build-flatpak
+          - .flatpak-builder

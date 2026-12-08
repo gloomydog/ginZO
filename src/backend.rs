@@ -3446,8 +3446,8 @@ async fn notify_message(c: &Client, room: &Room, ui: &Ui, since: u64, m: &Msg) {
         n.appname(APP_NAME)
             .summary(&summary)
             .body(&body)
-            .icon("ginzo")
-            .hint(notify_rust::Hint::DesktopEntry("ginzo".into()))
+            .icon(crate::desktop_id())
+            .hint(notify_rust::Hint::DesktopEntry(crate::desktop_id().into()))
             .hint(notify_rust::Hint::Category("im.received".into()))
             .action("default", t("Open"));
         if let Ok(h) = n.show_async().await {

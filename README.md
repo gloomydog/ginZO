@@ -45,12 +45,26 @@ Linux only for now. The interface is available in English and Japanese.
 
 ## Download
 
-A prebuilt binary for x86_64 Linux is on the [Releases page](https://github.com/gloomydog/ginZO/releases/latest)
-(`ginzo-<version>-x86_64-linux.tar.gz`, built with fat LTO).
+Prebuilt packages for x86_64 Linux are on the [Releases page](https://github.com/gloomydog/ginZO/releases/latest).
+Each file has a `.sha256` file next to it: `sha256sum -c <file>.sha256`
 
-- It needs **glibc 2.43 or newer** (e.g. current Arch Linux) and **SQLite 3** (`libsqlite3`).
-  On older distributions, build from source (below).
-- Check the download with the `.sha256` file: `sha256sum -c ginzo-*.tar.gz.sha256`
+**Flatpak** (any distribution; the Freedesktop runtime is fetched from Flathub):
+
+```sh
+flatpak install --user ./ginzo-0.2.1-x86_64.flatpak
+flatpak run io.github.gloomydog.ginZO
+```
+
+Data and keys inside the Flatpak are separate from a non-Flatpak install (`~/.var/app/io.github.gloomydog.ginZO/`).
+
+**Debian / Ubuntu** (`.deb`, built on Ubuntu 24.04: needs glibc 2.39 or newer, e.g. Ubuntu 24.04+ or Debian 13+):
+
+```sh
+sudo apt install ./ginzo_0.2.1-1_amd64.deb
+```
+
+**Binary** ([`ginzo-0.2.0-x86_64-linux.tar.gz`](https://github.com/gloomydog/ginZO/releases/tag/v0.2.0), built on Arch Linux with fat LTO;
+0.2.1 only changed packaging, so there is no new tarball): it needs **glibc 2.43 or newer** (e.g. current Arch Linux) and **SQLite 3** (`libsqlite3`).
 
 ```sh
 tar xzf ginzo-0.2.0-x86_64-linux.tar.gz
@@ -61,6 +75,8 @@ install -Dm755 ginzo ~/.local/bin/ginzo
 install -Dm644 ginzo.png ~/.local/share/icons/hicolor/256x256/apps/ginzo.png
 install -Dm644 ginzo.desktop ~/.local/share/applications/ginzo.desktop
 ```
+
+On other distributions, build from source (below).
 
 ## Build
 

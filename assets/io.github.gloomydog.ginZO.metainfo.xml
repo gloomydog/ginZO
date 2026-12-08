@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.gloomydog.ginZO</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>ginZO</name>
+  <summary>Privacy-focused Matrix chat client</summary>
+  <developer id="io.github.gloomydog">
+    <name>gloomydog</name>
+  </developer>
+  <description>
+    <p>
+      ginZO is a desktop client for Matrix with end-to-end encryption and a focus on privacy.
+      It is alpha software: expect bugs and breaking changes.
+    </p>
+    <ul>
+      <li>End-to-end encryption with device verification, key backup and recovery keys</li>
+      <li>Messages from unverified devices are hidden (Invisible Cryptography)</li>
+      <li>Sign in with OAuth 2.0 or a password, with multiple accounts</li>
+      <li>Encrypted local storage with auto-lock and an optional startup passphrase</li>
+      <li>Low-metadata mode: offline presence, generic device name, no original file names</li>
+      <li>Reactions, custom emoji and stickers, spaces and desktop notifications</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.gloomydog.ginZO.desktop</launchable>
+  <url type="homepage">https://github.com/gloomydog/ginZO</url>
+  <url type="bugtracker">https://github.com/gloomydog/ginZO/issues</url>
+  <url type="vcs-browser">https://github.com/gloomydog/ginZO</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Chat</caption>
+      <image>https://raw.githubusercontent.com/gloomydog/ginZO/v0.2.0/assets/screenshots/chat.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Sign-in</caption>
+      <image>https://raw.githubusercontent.com/gloomydog/ginZO/v0.2.0/assets/screenshots/login.png</image>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1">
+    <content_attribute id="social-chat">intense</content_attribute>
+    <content_attribute id="social-audio">none</content_attribute>
+    <content_attribute id="social-contacts">intense</content_attribute>
+    <content_attribute id="social-info">mild</content_attribute>
+  </content_rating>
+  <branding>
+    <color type="primary" scheme_preference="light">#e8e8e8</color>
+    <color type="primary" scheme_preference="dark">#222222</color>
+  </branding>
+  <categories>
+    <category>Network</category>
+    <category>Chat</category>
+    <category>InstantMessaging</category>
+  </categories>
+  <releases>
+    <release version="0.2.1" date="2026-12-08">
+      <description>
+        <p>Packaging: .deb and Flatpak builds.</p>
+      </description>
+    </release>
+    <release version="0.2.0" date="2026-12-07">
+      <description>
+        <p>Desktop notifications, unread counts, clickable links, account settings and room key export.</p>
+      </description>
+    </release>
+    <release version="0.1.0" date="2026-12-07"/>
+  </releases>
+</component>
