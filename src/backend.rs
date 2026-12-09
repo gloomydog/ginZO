@@ -99,6 +99,23 @@ pub enum Cmd {
     DeclineInvite { room: OwnedRoomId, ignore: Option<OwnedUserId> },
     /// メンション補完のため、ルームのメンバーを読む
     LoadMembers { room: OwnedRoomId },
+    /// 貼り付けた画像（PNG）を送る
+    SendImageData { room: OwnedRoomId, png: Vec<u8> },
+    /// ルームの設定とメンバー（権限つき）を読む
+    LoadRoomAdmin { room: OwnedRoomId },
+    SetRoomName { room: OwnedRoomId, name: String },
+    SetRoomTopic { room: OwnedRoomId, topic: String },
+    /// 画像を選んでルームのアイコンにする
+    PickRoomAvatar { room: OwnedRoomId },
+    Kick { room: OwnedRoomId, user: OwnedUserId, reason: Option<String> },
+    Ban { room: OwnedRoomId, user: OwnedUserId, reason: Option<String> },
+    Unban { room: OwnedRoomId, user: OwnedUserId },
+    /// 権限レベルを変える（0 一般 / 50 モデレーター / 100 管理者）
+    SetPower { room: OwnedRoomId, user: OwnedUserId, level: i64 },
+    /// サーバーの公開ルーム一覧を検索する（server が None なら自分のサーバー）
+    SearchPublicRooms { term: String, server: Option<String> },
+    /// 公開ルーム一覧から参加する（via は一覧を取ったサーバー）
+    JoinPublic { room: OwnedRoomId, alias: Option<String>, via: Option<String> },
     /// サーバーのユーザー一覧（user directory）を検索する
     SearchUsers { term: String },
     /// ルームに招待する
@@ -118,9 +135,9 @@ pub enum Cmd {
     /// disclosed が false なら、結果は締め切りまで見せない
     SendPoll { room: OwnedRoomId, question: String, answers: Vec<String>, disclosed: bool },
     /// 投票する（answers は選んだ選択肢の ID。空なら取り消し）
-    Vote { room: OwnedRoomId, poll: OwnedEventId, answers: Vec<String> },
+    Vote { room: OwnedRoomId, poll: OwnedEventId, answers: Vec<String>, stable: bool },
     /// 自分の投票を締め切る
-    EndPoll { room: OwnedRoomId, poll: OwnedEventId },
+    EndPoll { room: OwnedRoomId, poll: OwnedEventId, stable: bool },
     /// メッセージにリアクション。key は絵文字か mxc://（カスタム絵文字）
     React { room: OwnedRoomId, event_id: OwnedEventId, key: String, shortcode: Option<String> },
     SendSticker { room: OwnedRoomId, emote: Emote },
@@ -312,6 +329,8 @@ pub struct Poll {
     pub votes: std::collections::HashMap<OwnedUserId, (u64, Vec<String>)>,
     /// 締め切られた時刻
     pub ended: Option<u64>,
+    /// 安定版（m.poll.start）か。回答・締め切りは同じ形式で送る
+    pub stable: bool,
 }
 
 impl Poll {
@@ -480,6 +499,52 @@ pub struct Member {
     pub name: String,
 }
 
+/// ルームの設定画面に出す情報
+pub struct RoomAdmin {
+    pub room: OwnedRoomId,
+    pub name: String,
+    pub topic: String,
+    pub members: Vec<MemberRow>,
+    /// 自分の権限レベル（None はルームの作成者＝最上位）
+    pub my_power: Option<i64>,
+    pub can_name: bool,
+    pub can_topic: bool,
+    pub can_avatar: bool,
+    pub can_invite: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Membership {
+    Join,
+    Invite,
+    Ban,
+}
+
+pub struct MemberRow {
+    pub id: OwnedUserId,
+    pub name: String,
+    /// None はルームの作成者（room v12 以降。変えられない）
+    pub power: Option<i64>,
+    pub membership: Membership,
+    pub can_kick: bool,
+    pub can_ban: bool,
+    pub can_power: bool,
+}
+
+/// 公開ルーム一覧の 1 件
+#[derive(Clone)]
+pub struct PublicRoom {
+    pub id: OwnedRoomId,
+    pub alias: Option<String>,
+    pub name: String,
+    pub topic: String,
+    pub members: u64,
+    /// 誰でも参加できる（ノックなどが要らない）
+    pub joinable: bool,
+    /// 一覧を取ったサーバー（参加のときの via に使う）
+    pub via: Option<String>,
+}
+
 pub enum VerifyUi {
     Incoming(String),
     Waiting(String),
@@ -539,6 +604,10 @@ pub enum Ev {
     Rooms(Vec<RoomEntry>),
     Invites(Vec<InviteEntry>),
     Members { room: OwnedRoomId, list: Vec<Member> },
+    /// ルームの設定画面の中身
+    RoomAdmin(Box<RoomAdmin>),
+    /// 公開ルームの検索結果（term は検索した語）。Err はエラー文
+    PublicRooms { term: String, result: Result<Vec<PublicRoom>, String> },
     /// ユーザー検索の結果（term は検索した語）
     UserResults { term: String, list: Vec<Member> },
     /// 無視しているユーザー
@@ -1555,6 +1624,125 @@ pub async fn run(
                         }
                     });
                 }
+                Cmd::SendImageData { room, png } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let r = c.get_room(&room).ok_or(anyhow::anyhow!(t("Unknown room")))?;
+                    let jitter = settings.low_metadata;
+                    let ui = ui.clone();
+                    tokio::spawn(async move {
+                        if jitter {
+                            tokio::time::sleep(Duration::from_millis(secure::random_ms(500, 4000))).await;
+                        }
+                        if let Err(e) = send_png(&r, &ui, png).await {
+                            ui.send(Ev::Status(i18n::tf("Failed to send {}: {}", &[&"image.png", &e])));
+                        }
+                    });
+                }
+                Cmd::LoadRoomAdmin { room } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let ui = ui.clone();
+                    tokio::spawn(async move {
+                        match room_admin(&c, &room).await {
+                            Ok(a) => ui.send(Ev::RoomAdmin(Box::new(a))),
+                            Err(e) => ui.send(Ev::Status(i18n::tf("Error: could not load the room settings: {}", &[&e]))),
+                        }
+                    });
+                }
+                Cmd::SetRoomName { room, name } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let r = c.get_room(&room).ok_or(anyhow::anyhow!(t("Unknown room")))?;
+                    r.set_name(name.trim().to_owned()).await?;
+                    ui.send(Ev::Status(t("Room name changed").into()));
+                    send_rooms(&c, &ui).await;
+                }
+                Cmd::SetRoomTopic { room, topic } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let r = c.get_room(&room).ok_or(anyhow::anyhow!(t("Unknown room")))?;
+                    r.set_room_topic(topic.trim()).await?;
+                    ui.send(Ev::Status(t("Room topic changed").into()));
+                }
+                Cmd::PickRoomAvatar { room } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let r = c.get_room(&room).ok_or(anyhow::anyhow!(t("Unknown room")))?;
+                    let ui = ui.clone();
+                    tokio::spawn(async move {
+                        let res = async {
+                            let Some((mime, data)) = choose_image(t("Choose a room picture")).await? else { return Ok(false) };
+                            ui.send(Ev::Status(t("Uploading room picture…").into()));
+                            r.upload_avatar(&mime, data, None).await?;
+                            anyhow::Ok(true)
+                        }
+                        .await;
+                        match res {
+                            Ok(true) => {
+                                ui.send(Ev::Status(t("Room picture updated").into()));
+                                // 同期で新しいアイコンが届くまで少し待ってから読み直す
+                                tokio::time::sleep(Duration::from_secs(2)).await;
+                                let avatar = small_image(r.avatar(avatar_format()).await.ok().flatten());
+                                ui.send(Ev::RoomAvatar { room, avatar });
+                            }
+                            Ok(false) => {}
+                            Err(e) => ui.send(Ev::Status(i18n::tf("Error: {}", &[&e]))),
+                        }
+                    });
+                }
+                Cmd::Kick { room, user, reason } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let r = c.get_room(&room).ok_or(anyhow::anyhow!(t("Unknown room")))?;
+                    r.kick_user(&user, reason.as_deref()).await?;
+                    ui.send(Ev::Status(i18n::tf("Removed {} from the room", &[&user])));
+                    reload_admin(&c, &ui, room);
+                }
+                Cmd::Ban { room, user, reason } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let r = c.get_room(&room).ok_or(anyhow::anyhow!(t("Unknown room")))?;
+                    r.ban_user(&user, reason.as_deref()).await?;
+                    ui.send(Ev::Status(i18n::tf("Banned {}", &[&user])));
+                    reload_admin(&c, &ui, room);
+                }
+                Cmd::Unban { room, user } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let r = c.get_room(&room).ok_or(anyhow::anyhow!(t("Unknown room")))?;
+                    r.unban_user(&user, None).await?;
+                    ui.send(Ev::Status(i18n::tf("Unbanned {}", &[&user])));
+                    reload_admin(&c, &ui, room);
+                }
+                Cmd::SetPower { room, user, level } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let r = c.get_room(&room).ok_or(anyhow::anyhow!(t("Unknown room")))?;
+                    let level = matrix_sdk::ruma::Int::new(level).ok_or(anyhow::anyhow!("bad level"))?;
+                    r.update_power_levels(vec![(&user, level)]).await?;
+                    ui.send(Ev::Status(i18n::tf("Changed the role of {}", &[&user])));
+                    reload_admin(&c, &ui, room);
+                }
+                Cmd::SearchPublicRooms { term, server } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let ui = ui.clone();
+                    tokio::spawn(async move {
+                        let result = public_rooms(&c, &term, server.as_deref()).await.map_err(|e| e.to_string());
+                        ui.send(Ev::PublicRooms { term, result });
+                    });
+                }
+                Cmd::JoinPublic { room, alias, via } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let ui = ui.clone();
+                    tokio::spawn(async move {
+                        let target: OwnedRoomOrAliasId = match alias.as_deref().and_then(|a| OwnedRoomOrAliasId::try_from(a).ok()) {
+                            Some(a) => a,
+                            None => room.clone().into(),
+                        };
+                        let via: Vec<matrix_sdk::ruma::OwnedServerName> =
+                            via.into_iter().filter_map(|s| matrix_sdk::ruma::OwnedServerName::try_from(s).ok()).collect();
+                        match c.join_room_by_id_or_alias(&target, &via).await {
+                            Ok(r) => {
+                                send_rooms(&c, &ui).await;
+                                ui.send(Ev::OpenRoom(r.room_id().to_owned()));
+                                ui.send(Ev::Status(i18n::tf("Joined {}", &[&target])));
+                            }
+                            Err(e) => ui.send(Ev::Status(i18n::tf("Error: could not join {}: {}", &[&target, &e]))),
+                        }
+                    });
+                }
                 Cmd::SearchUsers { term } => {
                     let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
                     let ui = ui.clone();
@@ -1700,8 +1888,10 @@ pub async fn run(
                     let r = c.get_room(&room).ok_or(anyhow::anyhow!(t("Unknown room")))?;
                     r.send(content).await?;
                 }
-                Cmd::Vote { room, poll, answers } => {
-                    use matrix_sdk::ruma::events::poll::unstable_response::UnstablePollResponseEventContent;
+                Cmd::Vote { room, poll, answers, stable } => {
+                    use matrix_sdk::ruma::events::poll::{
+                        response::PollResponseEventContent, unstable_response::UnstablePollResponseEventContent,
+                    };
                     let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
                     let r = c.get_room(&room).ok_or(anyhow::anyhow!(t("Unknown room")))?;
                     let jitter = settings.low_metadata;
@@ -1710,16 +1900,28 @@ pub async fn run(
                         if jitter {
                             tokio::time::sleep(Duration::from_millis(secure::random_ms(500, 4000))).await;
                         }
-                        if let Err(e) = r.send(UnstablePollResponseEventContent::new(answers, poll)).await {
+                        let sent = if stable {
+                            r.send(PollResponseEventContent::new(answers.into(), poll)).await
+                        } else {
+                            r.send(UnstablePollResponseEventContent::new(answers, poll)).await
+                        };
+                        if let Err(e) = sent {
                             ui.send(Ev::Status(error_text(&e.to_string())));
                         }
                     });
                 }
-                Cmd::EndPoll { room, poll } => {
-                    use matrix_sdk::ruma::events::poll::unstable_end::UnstablePollEndEventContent;
+                Cmd::EndPoll { room, poll, stable } => {
+                    use matrix_sdk::ruma::events::{
+                        message::TextContentBlock,
+                        poll::{end::PollEndEventContent, unstable_end::UnstablePollEndEventContent},
+                    };
                     let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
                     let r = c.get_room(&room).ok_or(anyhow::anyhow!(t("Unknown room")))?;
-                    r.send(UnstablePollEndEventContent::new("The poll has ended.", poll)).await?;
+                    if stable {
+                        r.send(PollEndEventContent::new(TextContentBlock::plain("The poll has ended."), poll)).await?;
+                    } else {
+                        r.send(UnstablePollEndEventContent::new("The poll has ended.", poll)).await?;
+                    }
                 }
                 Cmd::Delete { room, event_id } => {
                     let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
@@ -2908,6 +3110,58 @@ async fn start(
         );
     }
 
+    // 安定版の投票（m.poll.*）
+    {
+        let ui = ui.clone();
+        c.add_event_handler(
+            move |ev: matrix_sdk::ruma::events::poll::start::OriginalSyncPollStartEvent,
+                  room: Room,
+                  client: Client,
+                  enc: Option<EncryptionInfo>| {
+                let ui = ui.clone();
+                async move {
+                    let m = stable_poll_msg(
+                        ev.event_id.clone(),
+                        ev.sender.clone(),
+                        u64::from(ev.origin_server_ts.0),
+                        &ev.content,
+                        trust_of(enc.as_ref()),
+                    );
+                    if m.edit_of.is_none() {
+                        notify_message(&client, &room, &ui, since, &m).await;
+                    }
+                    ui.send(Ev::Message { room: room.room_id().to_owned(), msg: m });
+                }
+            },
+        );
+    }
+    {
+        let ui = ui.clone();
+        c.add_event_handler(
+            move |ev: matrix_sdk::ruma::events::poll::response::OriginalSyncPollResponseEvent, room: Room| {
+                let ui = ui.clone();
+                async move {
+                    let mut m = Msg::new(ev.event_id.clone(), ev.sender.clone(), u64::from(ev.origin_server_ts.0), String::new(), Trust::Plain);
+                    m.vote = Some((ev.content.relates_to.event_id.clone(), ev.content.selections.to_vec()));
+                    ui.send(Ev::Message { room: room.room_id().to_owned(), msg: m });
+                }
+            },
+        );
+    }
+    {
+        let ui = ui.clone();
+        c.add_event_handler(
+            move |ev: matrix_sdk::ruma::events::poll::end::OriginalSyncPollEndEvent, room: Room| {
+                let ui = ui.clone();
+                async move {
+                    let mut m = Msg::new(ev.event_id.clone(), ev.sender.clone(), u64::from(ev.origin_server_ts.0), String::new(), Trust::Plain);
+                    m.ends_poll = Some(ev.content.relates_to.event_id.clone());
+                    ui.send(Ev::Message { room: room.room_id().to_owned(), msg: m });
+                }
+            },
+        );
+    }
+
     // to-device の検証リクエスト（自分の別端末からの検証は通常こちら）
     {
         let ui = ui.clone();
@@ -3376,6 +3630,25 @@ async fn send_one(r: &Room, ui: &Ui, path: &Path, name: &str) -> anyhow::Result<
     Ok(())
 }
 
+/// 貼り付けた画像を送る（クリップボードの画像は UI 側で PNG にしたもので、メタデータは無い）
+async fn send_png(r: &Room, ui: &Ui, png: Vec<u8>) -> anyhow::Result<()> {
+    let name = "image.png";
+    let dims = image::ImageReader::new(std::io::Cursor::new(&png))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok());
+    ui.send(Ev::Status(i18n::tf("Uploading {} ({})…", &[&name, &human_size(png.len() as u64)])));
+    let info = AttachmentInfo::Image(BaseImageInfo {
+        width: dims.and_then(|d| UInt::new(d.0.into())),
+        height: dims.and_then(|d| UInt::new(d.1.into())),
+        size: UInt::new(png.len() as u64),
+        ..Default::default()
+    });
+    r.send_attachment(name, &mime::IMAGE_PNG, png, AttachmentConfig::new().info(info)).await?;
+    ui.send(Ev::Status(i18n::tf("Sent {}{}", &[&name, &""])));
+    Ok(())
+}
+
 /// タイムラインに出す小さい画像を取る。送信側サムネイル > サーバー生成サムネイル > 原寸
 async fn fetch_preview(c: &Client, m: &Media) -> Option<Vec<u8>> {
     let b = fetch_preview_raw(c, m).await.filter(|b| secure::preview_ok(b))?;
@@ -3548,6 +3821,19 @@ fn timeline_to_msg(ev: &TimelineEvent) -> Option<Msg> {
             m.ends_poll = Some(p.content.relates_to.event_id.clone());
             m
         }
+        AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::PollStart(SyncMessageLikeEvent::Original(p))) => {
+            stable_poll_msg(event_id, sender_id, ts, &p.content, trust)
+        }
+        AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::PollResponse(SyncMessageLikeEvent::Original(p))) => {
+            let mut m = Msg::new(event_id, sender_id, ts, String::new(), trust);
+            m.vote = Some((p.content.relates_to.event_id.clone(), p.content.selections.to_vec()));
+            m
+        }
+        AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::PollEnd(SyncMessageLikeEvent::Original(p))) => {
+            let mut m = Msg::new(event_id, sender_id, ts, String::new(), trust);
+            m.ends_poll = Some(p.content.relates_to.event_id.clone());
+            m
+        }
         AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomEncrypted(_)) => {
             Msg::new(event_id, sender_id, ts, if untrusted { UTD_UNTRUSTED } else { UTD }.into(), trust)
         }
@@ -3609,6 +3895,34 @@ fn poll_msg(
         disclosed: block.kind != PollKind::Undisclosed,
         votes: Default::default(),
         ended: None,
+        stable: false,
+    }));
+    m
+}
+
+/// 安定版の投票（m.poll.start）
+fn stable_poll_msg(
+    event_id: OwnedEventId,
+    sender_id: OwnedUserId,
+    ts: u64,
+    content: &matrix_sdk::ruma::events::poll::start::PollStartEventContent,
+    trust: Trust,
+) -> Msg {
+    use matrix_sdk::ruma::events::{poll::start::PollKind, room::message::Relation};
+    let block = &content.poll;
+    let question = block.question.text.find_plain().unwrap_or_default().to_owned();
+    let mut m = Msg::new(event_id, sender_id, ts, question.clone(), trust);
+    if let Some(Relation::Replacement(r)) = &content.relates_to {
+        m.edit_of = Some(r.event_id.clone());
+    }
+    m.poll = Some(Box::new(Poll {
+        question,
+        answers: block.answers.iter().map(|a| (a.id.clone(), a.text.find_plain().unwrap_or_default().to_owned())).collect(),
+        max: usize::try_from(u64::from(block.max_selections)).unwrap_or(1).max(1),
+        disclosed: block.kind != PollKind::Undisclosed,
+        votes: Default::default(),
+        ended: None,
+        stable: true,
     }));
     m
 }
@@ -4123,13 +4437,23 @@ async fn send_own_profile(c: &Client, ui: &Ui) {
 
 /// アイコンにする画像を選び、位置情報などを除いてから送る
 async fn pick_avatar(c: &Client, ui: &Ui) -> anyhow::Result<()> {
+    let Some((mime, data)) = choose_image(t("Choose a profile picture")).await? else { return Ok(()) };
+    ui.send(Ev::Status(t("Uploading profile picture…").into()));
+    c.account().upload_avatar(&mime, data).await?;
+    send_own_profile(c, ui).await;
+    ui.send(Ev::Status(t("Profile picture updated").into()));
+    Ok(())
+}
+
+/// アイコン用の画像を選ぶ。大きすぎるもの・画像でないものは断り、位置情報などを除く
+async fn choose_image(title: &str) -> anyhow::Result<Option<(mime::Mime, Vec<u8>)>> {
     let Some(f) = rfd::AsyncFileDialog::new()
-        .set_title(t("Choose a profile picture"))
+        .set_title(title)
         .add_filter(t("Images"), &["png", "jpg", "jpeg", "gif", "webp"])
         .pick_file()
         .await
     else {
-        return Ok(());
+        return Ok(None);
     };
     let data = tokio::fs::read(f.path()).await?;
     if data.len() > 10 << 20 {
@@ -4146,11 +4470,113 @@ async fn pick_avatar(c: &Client, ui: &Ui) -> anyhow::Result<()> {
         secure::Stripped::Done(d) => d,
         secure::Stripped::Unsupported => data,
     };
-    ui.send(Ev::Status(t("Uploading profile picture…").into()));
-    c.account().upload_avatar(&mime, data).await?;
-    send_own_profile(c, ui).await;
-    ui.send(Ev::Status(t("Profile picture updated").into()));
-    Ok(())
+    Ok(Some((mime, data)))
+}
+
+/// ルームの設定画面の中身を集める
+async fn room_admin(c: &Client, room: &OwnedRoomId) -> anyhow::Result<RoomAdmin> {
+    use matrix_sdk::RoomMemberships;
+    use matrix_sdk::ruma::events::{StateEventType, room::{member::MembershipState, power_levels::UserPowerLevel}};
+    let r = c.get_room(room).ok_or(anyhow::anyhow!(t("Unknown room")))?;
+    let me = c.user_id().ok_or(anyhow::anyhow!(t("Not logged in")))?.to_owned();
+    let pl = r.power_levels().await?;
+    let level = |u: &matrix_sdk::ruma::UserId| match pl.for_user(u) {
+        UserPowerLevel::Infinite => None,
+        UserPowerLevel::Int(i) => Some(i64::from(i)),
+        _ => Some(0),
+    };
+    let mut members: Vec<MemberRow> = r
+        .members(RoomMemberships::JOIN | RoomMemberships::INVITE | RoomMemberships::BAN)
+        .await?
+        .iter()
+        .filter_map(|m| {
+            let membership = match m.membership() {
+                MembershipState::Join => Membership::Join,
+                MembershipState::Invite => Membership::Invite,
+                MembershipState::Ban => Membership::Ban,
+                _ => return None,
+            };
+            let id = m.user_id().to_owned();
+            let other = id != me;
+            Some(MemberRow {
+                name: m.name().to_owned(),
+                power: level(&id),
+                membership,
+                can_kick: other && membership != Membership::Ban && pl.user_can_kick_user(&me, &id),
+                can_ban: other
+                    && if membership == Membership::Ban { pl.user_can_unban_user(&me, &id) } else { pl.user_can_ban_user(&me, &id) },
+                can_power: membership == Membership::Join && pl.user_can_change_user_power_level(&me, &id),
+                id,
+            })
+        })
+        .collect();
+    // 管理者が上、次に名前順
+    members.sort_by(|a, b| {
+        (a.membership, std::cmp::Reverse(a.power.unwrap_or(i64::MAX)), a.name.to_lowercase())
+            .cmp(&(b.membership, std::cmp::Reverse(b.power.unwrap_or(i64::MAX)), b.name.to_lowercase()))
+    });
+    Ok(RoomAdmin {
+        room: room.clone(),
+        name: r.name().unwrap_or_default(),
+        topic: r.topic().unwrap_or_default(),
+        members,
+        my_power: level(&me),
+        can_name: pl.user_can_send_state(&me, StateEventType::RoomName),
+        can_topic: pl.user_can_send_state(&me, StateEventType::RoomTopic),
+        can_avatar: pl.user_can_send_state(&me, StateEventType::RoomAvatar),
+        can_invite: pl.user_can_invite(&me),
+    })
+}
+
+/// メンバーを変えたあと、設定画面を読み直す（同期で反映されるのを少し待つ）
+fn reload_admin(c: &Client, ui: &Ui, room: OwnedRoomId) {
+    let (c, ui) = (c.clone(), ui.clone());
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        if let Ok(a) = room_admin(&c, &room).await {
+            ui.send(Ev::RoomAdmin(Box::new(a)));
+        }
+    });
+}
+
+/// 公開ルーム一覧を検索する
+async fn public_rooms(c: &Client, term: &str, server: Option<&str>) -> anyhow::Result<Vec<PublicRoom>> {
+    use matrix_sdk::ruma::{
+        api::client::directory::get_public_rooms_filtered::v3::Request,
+        directory::Filter,
+        room::JoinRuleKind,
+    };
+    let mut req = Request::new();
+    let mut filter = Filter::new();
+    if !term.trim().is_empty() {
+        filter.generic_search_term = Some(term.trim().to_owned());
+    }
+    req.filter = filter;
+    req.limit = Some(UInt::from(50u32));
+    let server = match server.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Some(matrix_sdk::ruma::OwnedServerName::try_from(s).map_err(|_| anyhow::anyhow!("{}", i18n::tf("Not a server name: {}", &[&s])))?),
+        None => None,
+    };
+    req.server = server.clone();
+    let res = c.public_rooms_filtered(req).await?;
+    Ok(res
+        .chunk
+        .into_iter()
+        .filter(|r| r.room_type.is_none())
+        .map(|r| PublicRoom {
+            name: r
+                .name
+                .clone()
+                .or_else(|| r.canonical_alias.as_ref().map(|a| a.to_string()))
+                .unwrap_or_else(|| r.room_id.to_string()),
+            alias: r.canonical_alias.map(|a| a.to_string()),
+            topic: r.topic.unwrap_or_default(),
+            members: u64::from(r.num_joined_members),
+            joinable: r.join_rule == JoinRuleKind::Public,
+            via: server.as_ref().map(|s| s.to_string()),
+            id: r.room_id,
+        })
+        .collect())
 }
 
 /// 認証を OAuth（MAS）に任せているサーバーは、メール・電話番号をアカウントページで管理する。

@@ -8,6 +8,36 @@ use eframe::egui::{
     vec2,
 };
 
+/// 色のテーマ：(本体の色, 影の色)。0 なら標準の青
+static ACCENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn set_accent(c: Option<(Color32, Color32)>) {
+    let v = c.map_or(0, |(a, b)| {
+        1 << 48 | u64::from(u32::from_be_bytes([0, a.r(), a.g(), a.b()])) << 24 | u64::from(u32::from_be_bytes([0, b.r(), b.g(), b.b()]))
+    });
+    ACCENT.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn accent() -> Option<(Color32, Color32)> {
+    let v = ACCENT.load(std::sync::atomic::Ordering::Relaxed);
+    if v == 0 {
+        return None;
+    }
+    let c = |x: u64| Color32::from_rgb((x >> 16) as u8, (x >> 8) as u8, x as u8);
+    Some((c(v >> 24 & 0xFF_FFFF), c(v & 0xFF_FFFF)))
+}
+
+/// 2 色を t（0〜1）で混ぜる
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let f = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+/// 明るい色か（上に載せる文字を黒にするか白にするか）
+pub fn is_light(c: Color32) -> bool {
+    0.299 * f32::from(c.r()) + 0.587 * f32::from(c.g()) + 0.114 * f32::from(c.b()) > 150.0
+}
+
 /// ユーザー ID から決まる色（名前とアイコンの背景に使う）
 pub fn user_color(id: &str, dark: bool) -> Color32 {
     const DARK: [Color32; 8] = [
@@ -106,11 +136,13 @@ pub fn bubble(ui: &mut Ui, own: bool, highlight: bool, max_w: f32, add: impl FnO
     let dark = ui.visuals().dark_mode;
     // 背景を透かしているときは吹き出しも少し透かす（文字は不透明のまま）
     let alpha = f32::from(ui.visuals().panel_fill.a()) / 255.0;
-    let fill = match (own, dark) {
-        (true, true) => Color32::from_rgb(36, 84, 148),
-        (true, false) => Color32::from_rgb(210, 229, 255),
-        (false, true) => Color32::from_rgb(46, 48, 54),
-        (false, false) => Color32::from_rgb(232, 234, 239),
+    let fill = match (own, dark, accent()) {
+        (true, true, Some((_, shade))) => shade,
+        (true, false, Some((main, _))) => mix(Color32::WHITE, main, 0.24),
+        (true, true, None) => Color32::from_rgb(36, 84, 148),
+        (true, false, None) => Color32::from_rgb(210, 229, 255),
+        (false, true, _) => Color32::from_rgb(46, 48, 54),
+        (false, false, _) => Color32::from_rgb(232, 234, 239),
     }
     .gamma_multiply((alpha + 1.0) / 2.0);
     let radius = if own {
@@ -136,7 +168,7 @@ pub fn bubble(ui: &mut Ui, own: bool, highlight: bool, max_w: f32, add: impl FnO
             .show(ui, |ui| {
                 ui.set_max_width(max_w);
                 if own && dark {
-                    // 青い吹き出しの上では文字を明るくして読みやすくする
+                    // 色の濃い吹き出しの上では文字を明るくして読みやすくする
                     ui.visuals_mut().override_text_color = Some(Color32::from_rgb(238, 243, 252));
                 }
                 let align = if own { Align::Max } else { Align::Min };

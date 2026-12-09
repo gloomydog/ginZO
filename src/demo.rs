@@ -287,6 +287,7 @@ impl App {
                 .map(|(u, a)| (u.clone(), (now, vec![a.to_owned()])))
                 .collect(),
             ended: None,
+            stable: false,
         }));
         msgs.push(poll.clone());
         // ピン留めの見本
@@ -367,6 +368,76 @@ impl App {
                 searched: "al".into(),
                 focus: false,
             });
+        }
+        for (k, a) in [("red", crate::net::Accent::Red), ("blue", crate::net::Accent::Blue), ("brown", crate::net::Accent::Brown), ("green", crate::net::Accent::Green), ("purple", crate::net::Accent::Purple)] {
+            if opt(k) {
+                self.settings.accent = a;
+            }
+        }
+        if opt("admin") {
+            use crate::backend::{MemberRow, Membership, RoomAdmin};
+            let row = |id: &str, name: &str, power: Option<i64>, membership: Membership, other: bool| MemberRow {
+                id: id.try_into().unwrap(),
+                name: name.into(),
+                power,
+                membership,
+                can_kick: other,
+                can_ban: other,
+                can_power: other && membership == Membership::Join,
+            };
+            self.room_admin = Some(crate::AdminUi {
+                room: room.clone(),
+                name: "General".into(),
+                topic: "Everything about the project".into(),
+                filter: String::new(),
+                confirm: None,
+                data: Some(Box::new(RoomAdmin {
+                    room: room.clone(),
+                    name: "General".into(),
+                    topic: "Everything about the project".into(),
+                    members: vec![
+                        row(me.as_str(), "You", Some(100), Membership::Join, false),
+                        row("@alice:example.org", "Alice", Some(50), Membership::Join, true),
+                        row("@bob:example.org", "Bob", Some(0), Membership::Join, true),
+                        row("@carol:example.org", "Carol", Some(0), Membership::Invite, true),
+                        row("@spam:bad.example", "Spammer", Some(0), Membership::Ban, true),
+                    ],
+                    my_power: Some(100),
+                    can_name: true,
+                    can_topic: true,
+                    can_avatar: true,
+                    can_invite: true,
+                })),
+            });
+        }
+        if opt("explore") {
+            use crate::backend::PublicRoom;
+            let pr = |id: &str, alias: &str, name: &str, topic: &str, members: u64, joinable: bool| PublicRoom {
+                id: id.try_into().unwrap(),
+                alias: Some(alias.into()),
+                name: name.into(),
+                topic: topic.into(),
+                members,
+                joinable,
+                via: None,
+            };
+            self.public_rooms = Some((
+                String::new(),
+                Ok(vec![
+                    pr("!pub:example.org", "#lobby:example.org", "Public lobby", "Say hi! Be nice.", 1342, true),
+                    pr("!rust:example.org", "#rust:example.org", "Rust", "The Rust programming language", 8210, true),
+                    pr("!jp:example.org", "#japanese:example.org", "日本語チャット", "日本語で話しましょう", 512, true),
+                    pr("!knock:example.org", "#vip:example.org", "VIP lounge", "Ask to join", 42, false),
+                ]),
+            ));
+            self.dialog = Some(crate::Dialog::Explore { query: String::new(), server: String::new(), edited: 0.0, searched: "\n".into(), focus: false });
+        }
+        if opt("search") {
+            self.search = Some(crate::SearchUi { query: "release".into(), all: false, focus: false });
+        }
+        if opt("paste") {
+            let png: std::sync::Arc<[u8]> = std::sync::Arc::from(include_bytes!("../assets/themes/shiba-green-256.png").as_slice());
+            self.dialog = Some(crate::Dialog::PasteImage { room: room.clone(), png, uri: "bytes://paste-demo.png".into(), size: [256, 256] });
         }
         if opt("ignore") {
             self.confirm_ignore = Some(bob.clone());

@@ -20,7 +20,7 @@ use std::sync::mpsc as std_mpsc;
 use i18n::{t, tf};
 use backend::{Alert, AlertKind, Cmd, Ev, InviteEntry, MediaKind, Member, Msg, Reaction, RoomEntry, Trust, VerifyUi};
 use emoji::{Emote, Pack, PackSource};
-use net::{Settings, Theme};
+use net::{Accent, Settings, Theme};
 use eframe::egui::{self, FontData, FontFamily};
 use eframe::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
 use matrix_sdk::ruma::{OwnedDeviceId, OwnedEventId, OwnedRoomId, OwnedUserId};
@@ -29,6 +29,66 @@ use zeroize::{Zeroize, Zeroizing};
 
 /// アプリのアイコン（ウィンドウ・ログイン画面）
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
+
+/// 色のテーマのアイコン（犬の色違い）
+fn accent_icon(a: Accent) -> (&'static str, &'static [u8]) {
+    match a {
+        Accent::Classic => ("bytes://app-icon.png", ICON_PNG),
+        Accent::Red => ("bytes://shiba-red.png", include_bytes!("../assets/themes/shiba-red-256.png")),
+        Accent::Blue => ("bytes://shiba-blue.png", include_bytes!("../assets/themes/shiba-blue-256.png")),
+        Accent::Brown => ("bytes://shiba-brown.png", include_bytes!("../assets/themes/shiba-brown-256.png")),
+        Accent::Green => ("bytes://shiba-green.png", include_bytes!("../assets/themes/shiba-green-256.png")),
+        Accent::Purple => ("bytes://shiba-purple.png", include_bytes!("../assets/themes/shiba-purple-256.png")),
+    }
+}
+
+/// 色のテーマの (本体の色, 影の色)。アイコンの毛の色から取った
+fn accent_colors(a: Accent) -> Option<(egui::Color32, egui::Color32)> {
+    use egui::Color32 as C;
+    Some(match a {
+        Accent::Classic => return None,
+        Accent::Red => (C::from_rgb(0xC0, 0x2A, 0x30), C::from_rgb(0x74, 0x19, 0x1D)),
+        Accent::Blue => (C::from_rgb(0x2B, 0x54, 0xB8), C::from_rgb(0x1A, 0x32, 0x6F)),
+        Accent::Brown => (C::from_rgb(0x92, 0x5E, 0x2E), C::from_rgb(0x58, 0x38, 0x1B)),
+        Accent::Green => (C::from_rgb(0x8D, 0xBE, 0x2D), C::from_rgb(0x55, 0x73, 0x1B)),
+        Accent::Purple => (C::from_rgb(0x84, 0x42, 0xAC), C::from_rgb(0x50, 0x28, 0x68)),
+    })
+}
+
+fn accent_name(a: Accent) -> &'static str {
+    match a {
+        Accent::Classic => t("Classic"),
+        Accent::Red => t("Red"),
+        Accent::Blue => t("Blue"),
+        Accent::Brown => t("Brown"),
+        Accent::Green => t("Green"),
+        Accent::Purple => t("Purple"),
+    }
+}
+
+/// 上のバー・左のスペース列・入力欄のバーの枠。色のテーマではテーマの色で塗る
+fn bar_frame(ui: &egui::Ui, opacity: f32) -> egui::Frame {
+    let f = egui::Frame::side_top_panel(ui.style());
+    match widgets::accent() {
+        Some((main, shade)) => {
+            let fill = if ui.visuals().dark_mode {
+                shade
+            } else {
+                widgets::mix(egui::Color32::WHITE, main, 0.38)
+            };
+            f.fill(fill.gamma_multiply(opacity.clamp(0.3, 1.0)))
+        }
+        None => f,
+    }
+}
+
+/// 白い文字を載せるボタンの色
+fn accent_button() -> egui::Color32 {
+    widgets::accent().map_or(egui::Color32::from_rgb(40, 110, 200), |(main, shade)| widgets::mix(shade, main, 0.45))
+}
+
+/// いま使っている色のテーマ（ロゴの描画用）
+static ACCENT_NOW: std::sync::Mutex<Accent> = std::sync::Mutex::new(Accent::Classic);
 /// デスクトップの .desktop ファイル（ginzo.desktop）と合わせる ID
 const APP_ID: &str = "ginzo";
 
@@ -102,10 +162,13 @@ fn main() -> eframe::Result {
 /// アプリのロゴ（柴犬）。暗いテーマでは黒い顔が沈まないよう、明るい円の上に描く
 fn app_logo(ui: &mut egui::Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    if ui.visuals().dark_mode {
+    let accent = ACCENT_NOW.lock().map(|a| *a).unwrap_or_default();
+    // 白黒のアイコンは暗い背景だと見えにくいので、明るい丸を敷く
+    if ui.visuals().dark_mode && accent == Accent::Classic {
         ui.painter().circle_filled(rect.center(), size * 0.5, egui::Color32::from_gray(232));
     }
-    egui::Image::from_bytes("bytes://app-icon.png", ICON_PNG)
+    let (uri, bytes) = accent_icon(accent);
+    egui::Image::from_bytes(uri, bytes)
         .fit_to_exact_size(rect.size() * 0.92)
         .paint_at(ui, egui::Rect::from_center_size(rect.center(), rect.size() * 0.92));
 }
@@ -441,6 +504,12 @@ enum Action {
     StartChat,
     /// 表示中のルームに招待する
     Invite,
+    /// ルームの設定（名前・トピック・メンバー・権限）
+    RoomSettings,
+    /// 公開ルームを探す
+    Explore,
+    /// 読み込み済みのメッセージを検索
+    Search,
 }
 
 /// 右上に一定時間だけ出す通知
@@ -491,6 +560,68 @@ enum Dialog {
     /// ユーザーを探して招待する（room が None なら 1 対 1 の会話を始める）
     /// edited は最後に入力した時刻、searched は最後に検索した語
     FindUser { room: Option<OwnedRoomId>, query: String, pick: Option<Member>, edited: f64, searched: String, focus: bool },
+    /// 公開ルームを探す。searched は最後に検索した「サーバー\n語」
+    Explore { query: String, server: String, edited: f64, searched: String, focus: bool },
+    /// 貼り付けた画像を送る前の確認
+    PasteImage { room: OwnedRoomId, png: Arc<[u8]>, uri: String, size: [usize; 2] },
+}
+
+/// ルームの設定画面
+struct AdminUi {
+    room: OwnedRoomId,
+    data: Option<Box<backend::RoomAdmin>>,
+    name: String,
+    topic: String,
+    filter: String,
+    confirm: Option<AdminConfirm>,
+}
+
+/// メンバーへの操作の確認
+struct AdminConfirm {
+    user: OwnedUserId,
+    name: String,
+    kind: AdminKind,
+    reason: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum AdminKind {
+    Kick,
+    Ban,
+    Unban,
+    Power(i64),
+}
+
+/// メッセージ検索
+struct SearchUi {
+    query: String,
+    /// 読み込み済みの全ルームから探す
+    all: bool,
+    focus: bool,
+}
+
+/// 権限レベルの呼び名
+fn role_name(p: Option<i64>) -> String {
+    match p {
+        None => t("Owner").into(),
+        Some(p) if p >= 100 => t("Admin").into(),
+        Some(p) if p >= 50 => t("Moderator").into(),
+        Some(p) if p <= 0 => String::new(),
+        Some(p) => tf("Level {}", &[&p]),
+    }
+}
+
+/// クリップボードの画像を PNG にする
+fn encode_png(img: &egui::ColorImage) -> Option<Vec<u8>> {
+    let [w, h] = img.resolution();
+    if w == 0 || h == 0 || w * h > 50_000_000 {
+        return None;
+    }
+    let raw: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+    let buf = image::RgbaImage::from_raw(w as u32, h as u32, raw)?;
+    let mut out = Vec::new();
+    buf.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).ok()?;
+    Some(out)
 }
 
 /// 入力中の @ メンションの候補
@@ -506,10 +637,32 @@ struct MentionPopup {
 fn apply_look(ctx: &egui::Context, s: &Settings) {
     let a = s.opacity.clamp(0.3, 1.0);
     let fade = |c: egui::Color32, a: f32| c.gamma_multiply(a);
+    let accent = accent_colors(s.accent);
+    widgets::set_accent(accent);
+    if let Ok(mut now) = ACCENT_NOW.lock() {
+        *now = s.accent;
+    }
     for (theme, mut v) in [
         (egui::Theme::Dark, egui::Visuals::dark()),
         (egui::Theme::Light, egui::Visuals::light()),
     ] {
+        if let Some((main, shade)) = accent {
+            use widgets::mix;
+            let dark = theme == egui::Theme::Dark;
+            let sel = if dark { mix(shade, main, 0.45) } else { main };
+            v.selection.bg_fill = sel;
+            v.selection.stroke.color = if widgets::is_light(sel) { egui::Color32::from_gray(20) } else { egui::Color32::WHITE };
+            v.hyperlink_color = if dark { mix(main, egui::Color32::WHITE, 0.4) } else { mix(main, egui::Color32::BLACK, 0.25) };
+            // 背景にもほんの少しだけ色を混ぜる
+            let tint = if dark { shade } else { main };
+            let k = if dark { 0.10 } else { 0.05 };
+            // 半透明の色（faint_bg_color など）に混ぜると不透明な黒になるので、不透明な色だけに混ぜる
+            let tinted = |c: egui::Color32, k: f32| if c.a() == 255 { mix(c, tint, k) } else { c };
+            v.panel_fill = tinted(v.panel_fill, k);
+            v.window_fill = tinted(v.window_fill, k);
+            v.faint_bg_color = tinted(v.faint_bg_color, k);
+            v.extreme_bg_color = tinted(v.extreme_bg_color, k * 0.6);
+        }
         v.panel_fill = fade(v.panel_fill, a);
         v.window_fill = fade(v.window_fill, (a + 0.2).min(1.0));
         v.extreme_bg_color = fade(v.extreme_bg_color, (a + 0.1).min(1.0));
@@ -539,6 +692,8 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl+K", "Command palette (rooms and actions)"),
     ("Alt+↑ / Alt+↓", "Previous / next room"),
     ("Ctrl+,", "Settings"),
+    ("Ctrl+F", "Search messages"),
+    ("Ctrl+V", "Paste an image to send it"),
     ("Esc", "Close palette or window"),
     ("/me <text>", "Send an action message"),
     ("/join <#alias:server>", "Join a room"),
@@ -629,7 +784,7 @@ struct App {
     space: Option<OwnedRoomId>,
     dialog: Option<Dialog>,
     /// 画面に反映済みの見た目（テーマと不透明度）
-    applied_look: Option<(Theme, u32)>,
+    applied_look: Option<(Theme, u32, Accent)>,
     /// スライダー操作が終わったら保存する
     settings_dirty: bool,
     toasts: Vec<Toast>,
@@ -719,6 +874,15 @@ struct App {
     confirm_ignore: Option<OwnedUserId>,
     /// ユーザー検索の結果（検索した語, 結果）
     user_results: Option<(String, Vec<Member>)>,
+    room_admin: Option<AdminUi>,
+    /// 公開ルームの検索結果
+    public_rooms: Option<(String, Result<Vec<backend::PublicRoom>, String>)>,
+    search: Option<SearchUi>,
+    /// このメッセージまでスクロールする
+    jump_to: Option<OwnedEventId>,
+    /// 目立たせるメッセージと、やめる時刻
+    flash: Option<(OwnedEventId, f64)>,
+    paste_seq: u64,
     /// ピン留めされたメッセージ（読み込んだときのピンの並びと一緒に）
     pinned: HashMap<OwnedRoomId, (Vec<OwnedEventId>, Option<Vec<Msg>>)>,
     show_pinned: bool,
@@ -830,6 +994,12 @@ impl App {
             ignored: Vec::new(),
             confirm_ignore: None,
             user_results: None,
+            room_admin: None,
+            public_rooms: None,
+            search: None,
+            jump_to: None,
+            flash: None,
+            paste_seq: 0,
             pinned: HashMap::new(),
             show_pinned: false,
         }
@@ -885,6 +1055,14 @@ impl App {
         self.pinned.clear();
         self.confirm_ignore = None;
         self.user_results = None;
+        self.room_admin = None;
+        self.public_rooms = None;
+        if let Some(s) = &mut self.search {
+            s.query.zeroize();
+        }
+        self.search = None;
+        self.jump_to = None;
+        self.flash = None;
         self.reply_to = None;
         self.editing = None;
         self.confirm_delete = None;
@@ -1379,6 +1557,18 @@ impl App {
             }
             Ev::Ignored(list) => self.ignored = list,
             Ev::UserResults { term, list } => self.user_results = Some((term, list)),
+            Ev::RoomAdmin(a) => {
+                if let Some(ui) = &mut self.room_admin {
+                    if ui.room == a.room {
+                        if ui.data.is_none() {
+                            ui.name = a.name.clone();
+                            ui.topic = a.topic.clone();
+                        }
+                        ui.data = Some(a);
+                    }
+                }
+            }
+            Ev::PublicRooms { term, result } => self.public_rooms = Some((term, result)),
             Ev::Message { .. } | Ev::History { .. } | Ev::Preview { .. } | Ev::Emote { .. } | Ev::Pinned { .. }
                 if self.locked => {}
             Ev::Pinned { room, msgs } => {
@@ -1487,9 +1677,13 @@ impl App {
                 } else {
                     mine.push(answer);
                 }
-                self.cmd(Cmd::Vote { room, poll, answers: mine });
+                let stable = p.stable;
+                self.cmd(Cmd::Vote { room, poll, answers: mine, stable });
             }
-            MsgAct::EndPoll(id) => self.cmd(Cmd::EndPoll { room, poll: id }),
+            MsgAct::EndPoll(id) => {
+                let stable = find(self, &id).is_some_and(|m| m.poll.as_ref().is_some_and(|p| p.stable));
+                self.cmd(Cmd::EndPoll { room, poll: id, stable });
+            }
             MsgAct::Delete(id) => self.confirm_delete = Some((room, id)),
             MsgAct::Pick(id, pos) => {
                 self.request_packs(&room);
@@ -2027,6 +2221,30 @@ impl App {
         }
     }
 
+    fn open_room_admin(&mut self, room: OwnedRoomId) {
+        self.cmd(Cmd::LoadRoomAdmin { room: room.clone() });
+        self.room_admin = Some(AdminUi {
+            room,
+            data: None,
+            name: String::new(),
+            topic: String::new(),
+            filter: String::new(),
+            confirm: None,
+        });
+    }
+
+    /// 検索結果のメッセージを開く
+    fn jump(&mut self, room: OwnedRoomId, id: OwnedEventId, now: f64) {
+        if self.selected.as_ref() != Some(&room) {
+            if !self.visible_rooms().iter().any(|r| r.id == room) {
+                self.space = None;
+            }
+            self.select(room);
+        }
+        self.jump_to = Some(id.clone());
+        self.flash = Some((id, now + 2.5));
+    }
+
     /// ユーザー検索の窓を開く（room があればそのルームへの招待、無ければ 1 対 1 の会話）
     fn open_find_user(&mut self, room: Option<OwnedRoomId>) {
         self.user_results = None;
@@ -2076,6 +2294,9 @@ impl App {
             (t("Join a room…").to_owned(), Action::Join),
             (t("Start a chat…").to_owned(), Action::StartChat),
             (t("Invite people to this room…").to_owned(), Action::Invite),
+            (t("Room settings…").to_owned(), Action::RoomSettings),
+            (t("Explore public rooms…").to_owned(), Action::Explore),
+            (t("Search messages…").to_owned(), Action::Search),
             (t("Leave current room").to_owned(), Action::Leave),
             (t("Verify this device").to_owned(), Action::Verify),
             (t("Settings").to_owned(), Action::Settings),
@@ -2172,6 +2393,27 @@ impl App {
                 })
             }
             Action::StartChat => self.open_find_user(None),
+            Action::RoomSettings => match self.selected.clone() {
+                Some(room) => self.open_room_admin(room),
+                None => self.toast(t("Select a room first").into()),
+            },
+            Action::Explore => {
+                self.public_rooms = None;
+                self.dialog = Some(Dialog::Explore {
+                    query: String::new(),
+                    server: String::new(),
+                    edited: 0.0,
+                    searched: "\u{0}".into(),
+                    focus: true,
+                });
+            }
+            Action::Search => {
+                if self.search.is_none() {
+                    self.search = Some(SearchUi { query: String::new(), all: false, focus: true });
+                } else if let Some(s) = &mut self.search {
+                    s.focus = true;
+                }
+            }
             Action::Invite => match self.selected.clone() {
                 Some(room) => self.open_find_user(Some(room)),
                 None => self.toast(t("Select a room first").into()),
@@ -2200,6 +2442,9 @@ impl App {
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
             self.show_settings = true;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+            self.run(Action::Search);
         }
         if self.palette.is_none() {
             let step = ctx.input_mut(|i| {
@@ -2307,6 +2552,318 @@ impl App {
         if let Some(a) = chosen {
             self.palette = None;
             self.run(a);
+        }
+    }
+
+    /// ルームの設定：名前・トピック・アイコン・メンバーと権限
+    fn room_admin_window(&mut self, ctx: &egui::Context) {
+        let Some(adm) = &mut self.room_admin else { return };
+        let mut open = true;
+        let mut cmds: Vec<Cmd> = Vec::new();
+        let mut invite = false;
+        let mut dm: Option<OwnedUserId> = None;
+        let title = self.rooms.iter().find(|r| r.id == adm.room).map_or_else(|| t("Room settings").to_owned(), |r| tf("Settings: {}", &[&r.name]));
+        let me = self.me.clone();
+        egui::Window::new(title)
+            .id(egui::Id::unique("room-admin"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([460.0, 560.0])
+            .show(ctx, |ui| {
+                let Some(d) = &adm.data else {
+                    ui.spinner();
+                    return;
+                };
+                let room = adm.room.clone();
+                egui::Grid::new("room-admin-grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                    ui.label(t("Name"));
+                    ui.horizontal(|ui| {
+                        ui.add_enabled(d.can_name, egui::TextEdit::singleline(&mut adm.name).desired_width(260.0));
+                        let changed = adm.name.trim() != d.name && !adm.name.trim().is_empty();
+                        if d.can_name && ui.add_enabled(changed, egui::Button::new(t("Save"))).clicked() {
+                            cmds.push(Cmd::SetRoomName { room: room.clone(), name: adm.name.clone() });
+                        }
+                    });
+                    ui.end_row();
+                    ui.label(t("Topic"));
+                    ui.horizontal(|ui| {
+                        ui.add_enabled(d.can_topic, egui::TextEdit::multiline(&mut adm.topic).desired_rows(2).desired_width(260.0));
+                        if d.can_topic && ui.add_enabled(adm.topic.trim() != d.topic, egui::Button::new(t("Save"))).clicked() {
+                            cmds.push(Cmd::SetRoomTopic { room: room.clone(), topic: adm.topic.clone() });
+                        }
+                    });
+                    ui.end_row();
+                    ui.label(t("Picture"));
+                    if ui.add_enabled(d.can_avatar, egui::Button::new(t("Change picture…"))).clicked() {
+                        cmds.push(Cmd::PickRoomAvatar { room: room.clone() });
+                    }
+                    ui.end_row();
+                    ui.label(t("Your role"));
+                    let mine = role_name(d.my_power);
+                    ui.label(if mine.is_empty() { t("Member").to_owned() } else { mine });
+                    ui.end_row();
+                });
+                if !(d.can_name && d.can_topic && d.can_avatar) {
+                    ui.weak(t("Some settings need a higher role in this room."));
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let joined = d.members.iter().filter(|m| m.membership == backend::Membership::Join).count();
+                    ui.strong(tf("Members ({})", &[&joined]));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if d.can_invite && ui.button(t("👤＋ Invite")).clicked() {
+                            invite = true;
+                        }
+                        ui.add(egui::TextEdit::singleline(&mut adm.filter).hint_text(t("Filter…")).desired_width(140.0));
+                    });
+                });
+                egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                    for m in d.members.iter().filter(|m| fuzzy(&m.name, &adm.filter) || fuzzy(m.id.as_str(), &adm.filter)) {
+                        ui.horizontal(|ui| {
+                            let tag = match m.membership {
+                                backend::Membership::Join => String::new(),
+                                backend::Membership::Invite => format!("  ({})", t("invited")),
+                                backend::Membership::Ban => format!("  ({})", t("banned")),
+                            };
+                            ui.vertical(|ui| {
+                                ui.set_width(ui.available_width() - 150.0);
+                                ui.add(egui::Label::new(format!("{}{}", m.name, tag)).truncate());
+                                ui.add(egui::Label::new(egui::RichText::new(m.id.as_str()).small().weak()).truncate());
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let mine = m.id.as_str() == me;
+                                ui.menu_button("⋯", |ui| {
+                                    if m.can_power {
+                                        ui.label(egui::RichText::new(t("Role")).small().weak());
+                                        for (lvl, name) in [(0, t("Member")), (50, t("Moderator")), (100, t("Admin"))] {
+                                            // 自分より上の権限は渡せない
+                                            if d.my_power.is_some_and(|p| lvl > p) {
+                                                continue;
+                                            }
+                                            let cur = m.power == Some(lvl);
+                                            if ui.add(egui::Button::selectable(cur, name)).clicked() && !cur {
+                                                adm.confirm = Some(AdminConfirm { user: m.id.clone(), name: m.name.clone(), kind: AdminKind::Power(lvl), reason: String::new() });
+                                                ui.close();
+                                            }
+                                        }
+                                        ui.separator();
+                                    }
+                                    if !mine && ui.button(tf("💬  Message {}", &[&m.name])).clicked() {
+                                        dm = Some(m.id.clone());
+                                        ui.close();
+                                    }
+                                    if m.can_kick && ui.button(if m.membership == backend::Membership::Invite { t("Cancel invite") } else { t("Remove from room…") }).clicked() {
+                                        adm.confirm = Some(AdminConfirm { user: m.id.clone(), name: m.name.clone(), kind: AdminKind::Kick, reason: String::new() });
+                                        ui.close();
+                                    }
+                                    if m.can_ban {
+                                        let (label, kind) = if m.membership == backend::Membership::Ban {
+                                            (t("Unban…"), AdminKind::Unban)
+                                        } else {
+                                            (t("Ban…"), AdminKind::Ban)
+                                        };
+                                        if ui.button(egui::RichText::new(label).color(egui::Color32::from_rgb(220, 80, 70))).clicked() {
+                                            adm.confirm = Some(AdminConfirm { user: m.id.clone(), name: m.name.clone(), kind, reason: String::new() });
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                let role = role_name(m.power);
+                                if !role.is_empty() {
+                                    ui.label(egui::RichText::new(role).small().color(ui.visuals().selection.bg_fill));
+                                }
+                            });
+                        });
+                        ui.add_space(2.0);
+                    }
+                });
+            });
+        // 操作の確認
+        let mut close_confirm = false;
+        if let (Some(c), Some(d)) = (&mut adm.confirm, &adm.data) {
+            let room = adm.room.clone();
+            let modal = egui::Modal::new(egui::Id::unique("admin-confirm")).show(ctx, |ui| {
+                ui.set_max_width(380.0);
+                let (q, danger) = match c.kind {
+                    AdminKind::Kick => (tf("Remove {} from this room? They can come back if the room lets anyone join.", &[&c.name]), true),
+                    AdminKind::Ban => (tf("Ban {}? They will be removed and can't join again until unbanned.", &[&c.name]), true),
+                    AdminKind::Unban => (tf("Unban {}? They will be able to join again.", &[&c.name]), false),
+                    AdminKind::Power(l) => (tf("Change the role of {} to {}?", &[&c.name, &{ let r = role_name(Some(l)); if r.is_empty() { t("Member").to_owned() } else { r } }]), false),
+                };
+                ui.label(q);
+                if let AdminKind::Power(l) = c.kind {
+                    let mine = c.user.as_str() == me;
+                    if mine && d.my_power.is_some_and(|p| l < p) {
+                        ui.colored_label(egui::Color32::from_rgb(220, 160, 40), t("⚠ You are lowering your own role. You may not be able to get it back."));
+                    } else if !mine && d.my_power.is_some_and(|p| l >= p) {
+                        ui.colored_label(egui::Color32::from_rgb(220, 160, 40), t("⚠ They will have the same power as you, and you won't be able to undo this."));
+                    }
+                }
+                if matches!(c.kind, AdminKind::Kick | AdminKind::Ban) {
+                    ui.add(egui::TextEdit::singleline(&mut c.reason).hint_text(t("Reason (optional, visible to the room)")).desired_width(360.0));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let label = egui::RichText::new(t("Confirm"));
+                    let label = if danger { label.color(egui::Color32::from_rgb(220, 80, 70)) } else { label };
+                    if ui.button(label).clicked() {
+                        let reason = Some(c.reason.trim().to_owned()).filter(|r| !r.is_empty());
+                        cmds.push(match c.kind {
+                            AdminKind::Kick => Cmd::Kick { room: room.clone(), user: c.user.clone(), reason },
+                            AdminKind::Ban => Cmd::Ban { room: room.clone(), user: c.user.clone(), reason },
+                            AdminKind::Unban => Cmd::Unban { room: room.clone(), user: c.user.clone() },
+                            AdminKind::Power(level) => Cmd::SetPower { room: room.clone(), user: c.user.clone(), level },
+                        });
+                        close_confirm = true;
+                    }
+                    if ui.button(t("Cancel")).clicked() {
+                        close_confirm = true;
+                    }
+                });
+            });
+            if modal.should_close() {
+                close_confirm = true;
+            }
+        }
+        if close_confirm {
+            adm.confirm = None;
+        }
+        let room = adm.room.clone();
+        if !open {
+            self.room_admin = None;
+        }
+        for c in cmds {
+            self.cmd(c);
+        }
+        if invite {
+            self.open_find_user(Some(room));
+        }
+        if let Some(user) = dm {
+            self.cmd(Cmd::StartDm { user });
+        }
+    }
+
+    /// 読み込み済みのメッセージから探す（暗号化されたルームはサーバーで検索できないため）
+    fn search_window(&mut self, ctx: &egui::Context) {
+        let Some(s) = &mut self.search else { return };
+        let mut open = true;
+        let mut go: Option<(OwnedRoomId, OwnedEventId)> = None;
+        let mut load_more: Option<(OwnedRoomId, Option<String>)> = None;
+        let selected = self.selected.clone();
+        let views = &self.views;
+        let rooms = &self.rooms;
+        let profiles = &self.profiles;
+        let ignored = &self.ignored;
+        egui::Window::new(t("Search messages"))
+            .id(egui::Id::unique("search-messages"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([420.0, 480.0])
+            .default_pos(ctx.content_rect().right_top() + egui::vec2(-440.0, 70.0))
+            .show(ctx, |ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut s.query).hint_text(t("Search…")).desired_width(f32::INFINITY));
+                if std::mem::take(&mut s.focus) {
+                    r.request_focus();
+                }
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut s.all, false, t("This room"));
+                    ui.radio_value(&mut s.all, true, t("All open rooms"));
+                });
+                ui.weak(t("Searches messages already loaded on this device. Load older messages to search further back."));
+                if !s.all {
+                    if let Some(room) = &selected {
+                        if let Some(v) = views.get(room) {
+                            if !v.at_start && v.prev.is_some() && ui.button(t("Load older messages")).clicked() {
+                                load_more = Some((room.clone(), v.prev.clone()));
+                            }
+                        }
+                    }
+                }
+                ui.separator();
+                let q = s.query.trim().to_lowercase();
+                if q.is_empty() {
+                    return;
+                }
+                let mut hits: Vec<(&OwnedRoomId, &Msg)> = Vec::new();
+                for (room, v) in views.iter() {
+                    if !s.all && Some(room) != selected.as_ref() {
+                        continue;
+                    }
+                    for m in &v.msgs {
+                        if m.deleted || m.body == backend::UTD || m.body == backend::UTD_UNTRUSTED || ignored.contains(&m.sender_id) {
+                            continue;
+                        }
+                        if m.body.to_lowercase().contains(&q) {
+                            hits.push((room, m));
+                        }
+                    }
+                }
+                hits.sort_by(|a, b| b.1.ts.cmp(&a.1.ts));
+                let total = hits.len();
+                hits.truncate(200);
+                ui.weak(tf("{} result(s)", &[&total]));
+                egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                    for (room, m) in hits {
+                        let room_name = rooms.iter().find(|r| &r.id == room).map_or(room.as_str(), |r| r.name.as_str());
+                        let who = profiles
+                            .get(&m.sender_id)
+                            .and_then(|p| p.name.as_deref())
+                            .unwrap_or_else(|| widgets::short_name(m.sender_id.as_str()));
+                        let when = widgets::local_time(m.ts).format("%Y-%m-%d %H:%M");
+                        let head = if s.all { format!("{room_name} · {who} · {when}") } else { format!("{who} · {when}") };
+                        // 当たった所の前後だけを出し、当たった語を強調する
+                        let body = m.body.replace('\n', " ");
+                        let lower = body.to_lowercase();
+                        let mut job = egui::text::LayoutJob::default();
+                        let normal = egui::TextFormat { color: ui.visuals().text_color(), ..Default::default() };
+                        let strong = egui::TextFormat { color: ui.visuals().strong_text_color(), background: ui.visuals().selection.bg_fill.gamma_multiply(0.5), ..Default::default() };
+                        match lower.find(&q).filter(|i| body.is_char_boundary(*i) && body.is_char_boundary(*i + q.len())) {
+                            Some(i) => {
+                                let start = body[..i].char_indices().rev().nth(40).map_or(0, |(k, _)| k);
+                                if start > 0 {
+                                    job.append("…", 0.0, normal.clone());
+                                }
+                                job.append(&body[start..i], 0.0, normal.clone());
+                                job.append(&body[i..i + q.len()], 0.0, strong);
+                                let rest: String = body[i + q.len()..].chars().take(120).collect();
+                                job.append(&rest, 0.0, normal);
+                            }
+                            None => job.append(&body.chars().take(160).collect::<String>(), 0.0, normal),
+                        }
+                        let resp = egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(6, 4))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add(egui::Label::new(egui::RichText::new(head).small().weak()).truncate());
+                                ui.add(egui::Label::new(job).wrap());
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(resp.rect, 6.0, ui.visuals().widgets.hovered.weak_bg_fill.gamma_multiply(0.4));
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            go = Some((room.clone(), m.event_id.clone()));
+                        }
+                    }
+                });
+            });
+        if !open {
+            if let Some(s) = &mut self.search {
+                s.query.zeroize();
+            }
+            self.search = None;
+        }
+        if let Some((room, from)) = load_more {
+            self.cmd(Cmd::LoadHistory { room, from });
+        }
+        if let Some((room, id)) = go {
+            let now = ctx.input(|i| i.time);
+            self.jump(room, id, now);
         }
     }
 
@@ -2490,6 +3047,23 @@ impl App {
                                                 .clicked()
                                             {
                                                 new_settings.theme = t;
+                                            }
+                                        }
+                                    });
+                                });
+                                widgets::card(ui, t("Color theme"), |ui| {
+                                    ui.weak(t("Colors and icon to match one of the dogs."));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for a in Accent::ALL {
+                                            let sel = new_settings.accent == a;
+                                            let (uri, bytes) = accent_icon(a);
+                                            let img = egui::Image::from_bytes(uri, bytes).fit_to_exact_size(egui::vec2(40.0, 40.0));
+                                            let resp = ui.add(
+                                                egui::Button::selectable(sel, (img, accent_name(a)))
+                                                    .min_size(egui::vec2(96.0, 52.0)),
+                                            );
+                                            if resp.clicked() {
+                                                new_settings.accent = a;
                                             }
                                         }
                                     });
@@ -3222,8 +3796,14 @@ impl App {
         let dialog = &mut dialog_owned;
         let mut open = true;
         let mut done: Option<Cmd> = None;
+        let (mut send_paste, mut cancel_paste) = (false, false);
         // ユーザー検索（窓は開いたまま）
         let mut search: Option<String> = None;
+        // 公開ルームの検索 (語, サーバー)
+        let mut explore: Option<(String, Option<String>)> = None;
+        let mut open_room: Option<OwnedRoomId> = None;
+        let public_rooms = self.public_rooms.as_ref();
+        let joined: HashSet<OwnedRoomId> = self.rooms.iter().map(|r| r.id.clone()).collect();
         let low_meta = self.settings.low_metadata;
         let user_results = self.user_results.as_ref();
         let now = ctx.input(|i| i.time);
@@ -3270,6 +3850,8 @@ impl App {
             Dialog::NewPoll { .. } => t("Create a poll"),
             Dialog::FindUser { room: None, .. } => t("Start a chat"),
             Dialog::FindUser { room: Some(_), .. } => t("Invite people"),
+            Dialog::Explore { .. } => t("Explore public rooms"),
+            Dialog::PasteImage { .. } => t("Send image"),
         };
         egui::Window::new(title)
             .open(&mut open)
@@ -3479,6 +4061,111 @@ impl App {
                         }
                     }
                 }
+                Dialog::Explore { query, server, edited, searched, focus } => {
+                    let resp = ui
+                        .horizontal(|ui| {
+                            let r = ui.add(egui::TextEdit::singleline(query).hint_text(t("Search public rooms…")).desired_width(300.0));
+                            ui.add(egui::TextEdit::singleline(server).hint_text(t("Server (optional)")).desired_width(150.0))
+                                .on_hover_text(t("Another server's directory, e.g. matrix.org. Leave empty for your own server."));
+                            r
+                        })
+                        .inner;
+                    if std::mem::take(focus) {
+                        resp.request_focus();
+                    }
+                    if resp.changed() {
+                        *edited = now;
+                    }
+                    let key = format!("{}\n{}", server.trim(), query.trim());
+                    if key != *searched {
+                        if now - *edited >= 0.5 {
+                            *searched = key;
+                            let sv = Some(server.trim().to_owned()).filter(|s| !s.is_empty());
+                            explore = Some((query.trim().to_owned(), sv));
+                        } else {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                        }
+                    }
+                    ui.separator();
+                    egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                        ui.set_width(470.0);
+                        match public_rooms {
+                            None => {
+                                ui.spinner();
+                            }
+                            Some((_, Err(e))) => {
+                                ui.colored_label(egui::Color32::from_rgb(220, 80, 70), tf("Error: {}", &[&e]));
+                            }
+                            Some((_, Ok(list))) if list.is_empty() => {
+                                ui.weak(t("No public rooms found"));
+                            }
+                            Some((_, Ok(list))) => {
+                                for r in list {
+                                    egui::Frame::new()
+                                        .fill(ui.visuals().faint_bg_color)
+                                        .corner_radius(egui::CornerRadius::same(6))
+                                        .inner_margin(egui::Margin::same(8))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.set_width(ui.available_width() - 90.0);
+                                                    ui.add(egui::Label::new(egui::RichText::new(&r.name).strong()).truncate());
+                                                    let mut meta = tf("👥 {}", &[&r.members]);
+                                                    if let Some(a) = &r.alias {
+                                                        meta = format!("{a}  ·  {meta}");
+                                                    }
+                                                    ui.add(egui::Label::new(egui::RichText::new(meta).small().weak()).truncate());
+                                                    if !r.topic.is_empty() {
+                                                        let topic: String = r.topic.chars().take(200).collect();
+                                                        ui.add(egui::Label::new(egui::RichText::new(topic).small()).wrap());
+                                                    }
+                                                });
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    if joined.contains(&r.id) {
+                                                        if ui.button(t("Open")).clicked() {
+                                                            open_room = Some(r.id.clone());
+                                                        }
+                                                    } else if r.joinable {
+                                                        if ui.button(t("Join")).clicked() {
+                                                            done = Some(Cmd::JoinPublic {
+                                                                room: r.id.clone(),
+                                                                alias: r.alias.clone(),
+                                                                via: r.via.clone(),
+                                                            });
+                                                        }
+                                                    } else {
+                                                        ui.add_enabled(false, egui::Button::new(t("Join")))
+                                                            .on_disabled_hover_text(t("This room needs an invite"));
+                                                    }
+                                                });
+                                            });
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                            }
+                        }
+                    });
+                }
+                Dialog::PasteImage { png, uri, size, .. } => {
+                    let bytes: Arc<[u8]> = png.clone();
+                    let [w, h] = *size;
+                    let scale = (420.0 / w as f32).min(320.0 / h as f32).min(1.0);
+                    ui.add(
+                        egui::Image::from_bytes(uri.clone(), egui::load::Bytes::Shared(bytes))
+                            .fit_to_exact_size(egui::vec2(w as f32 * scale, h as f32 * scale)),
+                    );
+                    ui.weak(tf("{} × {} px", &[&w, &h]));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button(t("Send")).clicked() {
+                            send_paste = true;
+                        }
+                        if ui.button(t("Cancel")).clicked() {
+                            cancel_paste = true;
+                        }
+                    });
+                }
                 Dialog::AddToSpace { space, picks } => {
                     pick_list(ui, picks, &space_children);
                     ui.separator();
@@ -3490,10 +4177,26 @@ impl App {
         if let Some(term) = search {
             self.cmd(Cmd::SearchUsers { term });
         }
+        if let Some((term, server)) = explore {
+            self.public_rooms = None;
+            self.cmd(Cmd::SearchPublicRooms { term, server });
+        }
+        if send_paste {
+            if let Dialog::PasteImage { room, png, .. } = &dialog_owned {
+                done = Some(Cmd::SendImageData { room: room.clone(), png: png.to_vec() });
+            }
+        }
+        let keep = done.is_none() && open && !cancel_paste && open_room.is_none() && self.dialog.is_none();
         if let Some(c) = done {
             self.cmd(c);
-        } else if open && self.dialog.is_none() {
+        }
+        if let Some(id) = open_room {
+            self.run(Action::Room(id));
+        }
+        if keep {
             self.dialog = Some(dialog_owned);
+        } else if let Dialog::PasteImage { uri, .. } = &dialog_owned {
+            ctx.forget_image(uri);
         }
     }
 
@@ -3561,7 +4264,7 @@ impl App {
                     } else {
                         let big = egui::vec2(ui.available_width(), 40.0);
                         let create = egui::Button::new(egui::RichText::new(t("Create account")).size(16.0).color(egui::Color32::WHITE))
-                            .fill(egui::Color32::from_rgb(40, 110, 200))
+                            .fill(accent_button())
                             .min_size(big);
                         if ui.add(create).clicked() {
                             self.start_oauth(true);
@@ -3718,7 +4421,8 @@ impl App {
     }
 
     fn main_ui(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("top").show(ui, |ui| {
+        let opacity = self.settings.opacity;
+        egui::Panel::top("top").frame(bar_frame(ui, opacity)).show(ui, |ui| {
             ui.add_space(5.0);
             ui.horizontal(|ui| {
                 ui.set_min_height(34.0);
@@ -3812,9 +4516,10 @@ impl App {
         let mut want_avatars = Vec::new();
         let mut action = None;
         let mut new_dialog = None;
+        let mut admin_room: Option<OwnedRoomId> = None;
 
         // 左端：スペースの列
-        egui::Panel::left("spaces").resizable(false).exact_size(58.0).show(ui, |ui| {
+        egui::Panel::left("spaces").resizable(false).exact_size(58.0).frame(bar_frame(ui, opacity)).show(ui, |ui| {
             ui.add_space(6.0);
             if widgets::space_button(ui, self.space.is_none(), "home", "⌂", None)
                 .on_hover_text("All rooms")
@@ -3871,6 +4576,10 @@ impl App {
                     ui.menu_button("＋", |ui| {
                         if ui.button(t("Start a chat…")).clicked() {
                             action = Some(Action::StartChat);
+                            ui.close();
+                        }
+                        if ui.button(t("Explore public rooms…")).clicked() {
+                            action = Some(Action::Explore);
                             ui.close();
                         }
                         if ui.button(t("Create a room…")).clicked() {
@@ -3955,6 +4664,10 @@ impl App {
                                 ui.close();
                             }
                         }
+                        if ui.button(t("Room settings…")).clicked() {
+                            admin_room = Some(r.id.clone());
+                            ui.close();
+                        }
                         if ui.button(t("Invite people…")).clicked() {
                             new_dialog = Some(Dialog::FindUser {
                                 room: Some(r.id.clone()),
@@ -3982,6 +4695,9 @@ impl App {
         }
         if let Some(c) = invite_cmd {
             self.cmd(c);
+        }
+        if let Some(room) = admin_room {
+            self.open_room_admin(room);
         }
         if new_dialog.is_some() {
             self.dialog = new_dialog;
@@ -4011,7 +4727,7 @@ impl App {
 
         let mut cancel_compose = false;
         let mut edit_last = false;
-        egui::Panel::bottom("input").show(ui, |ui| {
+        egui::Panel::bottom("input").frame(bar_frame(ui, opacity)).show(ui, |ui| {
             ui.add_space(8.0);
             let bar = if let Some((_, name, snip)) = &self.reply_to {
                 Some((tf("↩ Replying to {}", &[&name]), snip.clone()))
@@ -4215,6 +4931,11 @@ impl App {
         let mut acts: Vec<MsgAct> = Vec::new();
         let mut open_restore = false;
         let mut invite_here = false;
+        let mut header_action: Option<Action> = None;
+        let now = ui.ctx().input(|i| i.time);
+        let jump = self.jump_to.clone();
+        let flash_id = self.flash.as_ref().filter(|(_, until)| *until > now).map(|(id, _)| id.clone());
+        let mut jumped = false;
         egui::CentralPanel::default().show(ui, |ui| {
             let Some(room) = &self.selected else {
                 if self.decoy || self.rooms.is_empty() {
@@ -4241,6 +4962,12 @@ impl App {
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("⚙").on_hover_text(t("Room settings")).clicked() {
+                        header_action = Some(Action::RoomSettings);
+                    }
+                    if ui.button("🔍").on_hover_text(t("Search messages (Ctrl+F)")).clicked() {
+                        header_action = Some(Action::Search);
+                    }
                     if ui.button(t("👤＋ Invite")).on_hover_text(t("Invite people to this room")).clicked() {
                         invite_here = true;
                     }
@@ -4371,7 +5098,7 @@ impl App {
                                 }
                                 None => (String::new(), t("Reply").into(), t("Original message not loaded").into()),
                             }),
-                            editing: self.editing.as_ref() == Some(&m.event_id),
+                            editing: self.editing.as_ref() == Some(&m.event_id) || flash_id.as_ref() == Some(&m.event_id),
                         };
                         let mut cx = MsgCx {
                             room_encrypted: encrypted,
@@ -4382,7 +5109,11 @@ impl App {
                             acts: &mut acts,
                             pinned: &pinned_ids,
                         };
-                        message_ui(ui, m, &who, &mut cx);
+                        let r = ui.scope(|ui| message_ui(ui, m, &who, &mut cx)).response;
+                        if jump.as_ref() == Some(&m.event_id) {
+                            r.scroll_to_me(Some(egui::Align::Center));
+                            jumped = true;
+                        }
                         prev = Some(m);
                     }
                     ui.add_space(8.0);
@@ -4402,12 +5133,47 @@ impl App {
         if invite_here {
             self.run(Action::Invite);
         }
+        if let Some(a) = header_action {
+            self.run(a);
+        }
+        if jumped {
+            self.jump_to = None;
+        }
+        if flash_id.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        } else {
+            self.flash = None;
+        }
         if open_restore {
             self.show_settings = true;
             self.settings_tab = SettingsTab::Security;
         }
         if let Some((room, from)) = load_more {
             self.cmd(Cmd::LoadHistory { room, from });
+        }
+
+        // Ctrl+V で貼り付けた画像（スクリーンショットなど）は、確認してから送る
+        let pasted = ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::PasteImage(img) => Some(img.clone()),
+                _ => None,
+            })
+        });
+        if let (Some(img), Some(room)) = (pasted, self.selected.clone()) {
+            if self.dialog.is_none() {
+                match encode_png(&img) {
+                    Some(png) => {
+                        self.paste_seq += 1;
+                        self.dialog = Some(Dialog::PasteImage {
+                            room,
+                            png: Arc::from(png),
+                            uri: format!("bytes://paste-{}.png", self.paste_seq),
+                            size: img.resolution(),
+                        });
+                    }
+                    None => self.toast(t("Could not read the image on the clipboard").into()),
+                }
+            }
         }
 
         // ファイルをドラッグ中は案内を出す
@@ -4425,6 +5191,8 @@ impl App {
         self.picker_window(&ctx);
         self.toasts_ui(&ctx);
         self.dialog_window(&ctx);
+        self.room_admin_window(&ctx);
+        self.search_window(&ctx);
         self.verify_window(&ctx);
         self.settings_window(&ctx);
         self.alerts_window(&ctx);
@@ -5609,9 +6377,15 @@ impl eframe::App for App {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         i18n::set_language(self.settings.language);
-        let look = (self.settings.theme, (self.settings.opacity * 100.0) as u32);
+        let look = (self.settings.theme, (self.settings.opacity * 100.0) as u32, self.settings.accent);
         if self.applied_look != Some(look) {
             apply_look(ui.ctx(), &self.settings);
+            // ウィンドウのアイコンも犬の色に合わせる
+            if self.applied_look.is_none_or(|l| l.2 != look.2) {
+                if let Ok(icon) = eframe::icon_data::from_png_bytes(accent_icon(look.2).1) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(icon))));
+                }
+            }
             self.applied_look = Some(look);
         }
         match self.screen {
@@ -5663,6 +6437,7 @@ mod poll_tests {
             disclosed: true,
             votes: HashMap::new(),
             ended: None,
+            stable: false,
         }));
         m
     }

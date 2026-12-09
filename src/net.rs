@@ -15,6 +15,22 @@ pub enum Theme {
     Light,
 }
 
+/// 色のテーマ（アイコンの犬の色）。Classic は元の白黒のアイコンと青
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
+pub enum Accent {
+    #[default]
+    Classic,
+    Red,
+    Blue,
+    Brown,
+    Green,
+    Purple,
+}
+
+impl Accent {
+    pub const ALL: [Accent; 6] = [Accent::Classic, Accent::Red, Accent::Blue, Accent::Brown, Accent::Green, Accent::Purple];
+}
+
 /// 永続化する設定（秘密は含まない）
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct Settings {
@@ -26,6 +42,9 @@ pub struct Settings {
     pub strict_pq: bool,
     #[serde(default)]
     pub theme: Theme,
+    /// 色のテーマ
+    #[serde(default)]
+    pub accent: Accent,
     /// 背景の不透明度（0.3〜1.0）。文字は常に不透明
     #[serde(default = "full_opacity")]
     pub opacity: f32,
@@ -63,7 +82,7 @@ fn full_opacity() -> f32 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { low_metadata: false, strict_pq: false, theme: Theme::System, opacity: 1.0, auto_lock_mins: default_auto_lock(), lock_with_screen: true, language: Default::default(), notifications: true, notify_preview: true, markdown: true }
+        Self { low_metadata: false, strict_pq: false, theme: Theme::System, accent: Accent::Classic, opacity: 1.0, auto_lock_mins: default_auto_lock(), lock_with_screen: true, language: Default::default(), notifications: true, notify_preview: true, markdown: true }
     }
 }
 

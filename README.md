@@ -39,8 +39,12 @@ Linux only for now. The interface is available in English and Japanese.
 - Formatted messages are displayed with their formatting (headings, bold, quotes, lists, code; external images are never loaded)
 - **Markdown** formatting (`**bold**`, `` `code` ``, quotes, lists; raw HTML is never sent as markup) and **@mentions** with completion from the room's members
 - **Invites**: join or decline, or decline and ignore the sender; **ignore users** (managed in Settings → Privacy)
+- **Room settings** (⚙ at the top of a room or right-click → Room settings…): name, topic and picture; members with roles (Member / Moderator / Admin), change roles, remove, ban and unban. Each action asks first and warns before changes you can't undo
+- **Explore public rooms** (＋ → Explore public rooms…): search your server's or another server's public directory and join
+- **Message search** (Ctrl+F or 🔍): searches messages already loaded on this device, in this room or all open rooms (encrypted rooms can't be searched on the server); load older messages to go further back; click a result to jump to it
+- **Paste images** with Ctrl+V (e.g. screenshots); a preview is shown before sending
 - **Find people, invite and start chats**: search the server's user directory by name or enter a full `@name:server`; invite to the current room (👤＋ Invite, room menu or `/invite`) or start an encrypted one-to-one chat (＋ → Start a chat…, "Message …" on a message, or `/dm`). An existing chat with that person is reused. In low-metadata mode the directory isn't searched: enter the full ID
-- **Polls** (📊 button next to the message box; open or closed results; vote, end), **pinned messages**, **forwarding** to another room (with a warning when the target isn't encrypted)
+- **Polls** (📊 button next to the message box; open or closed results; vote, end; Element's newer `m.poll.*` polls are shown and can be voted on too), **pinned messages**, **forwarding** to another room (with a warning when the target isn't encrypted)
 - Per-room **drafts**, kept only in memory and wiped when the app locks
 - **Reactions** and **custom emoji / stickers (MSC2545 image packs)**
 - **Desktop notifications** for new messages while the app is running (content can be hidden; always hidden while locked)
@@ -52,7 +56,7 @@ Linux only for now. The interface is available in English and Japanese.
   (on servers that delegate accounts to OAuth/MAS, such as matrix.org, the server's account page is opened instead)
 - **Encryption details**: this device's session ID and session key (fingerprint) for manual verification,
   and export of room keys to a passphrase-protected file (Element-compatible)
-- Spaces, room creation, command palette (Ctrl+K), light/dark themes, translucent window
+- Spaces, room creation, command palette (Ctrl+K), light/dark themes, **color themes** (Settings → Appearance → Color theme: red, blue, brown, green or purple dog; colors the bars, selections and your messages, and changes the in-app icon), translucent window
 
 ## Download
 
