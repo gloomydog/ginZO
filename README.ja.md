@@ -10,11 +10,11 @@ Matrix 用のデスクトップクライアント（Linux）。エンドツー�
 
 <p>
   <img src="assets/icon.svg" alt="ginZO" width="15%">
-  <img src="assets/themes/shiba-red.svg" alt="赤" width="15%">
-  <img src="assets/themes/shiba-blue.svg" alt="青" width="15%">
-  <img src="assets/themes/shiba-brown.svg" alt="茶" width="15%">
-  <img src="assets/themes/shiba-green.svg" alt="緑" width="15%">
-  <img src="assets/themes/shiba-purple.svg" alt="紫" width="15%">
+  <img src="assets/themes/shiba-red-256.png" alt="赤" width="15%">
+  <img src="assets/themes/shiba-blue-256.png" alt="青" width="15%">
+  <img src="assets/themes/shiba-brown-256.png" alt="茶" width="15%">
+  <img src="assets/themes/shiba-green-256.png" alt="緑" width="15%">
+  <img src="assets/themes/shiba-purple-256.png" alt="紫" width="15%">
 </p>
 
 ## スクリーンショット

@@ -12,11 +12,11 @@ Linux only for now. The interface is available in English and Japanese.
 
 <p>
   <img src="assets/icon.svg" alt="ginZO" width="15%">
-  <img src="assets/themes/shiba-red.svg" alt="Red" width="15%">
-  <img src="assets/themes/shiba-blue.svg" alt="Blue" width="15%">
-  <img src="assets/themes/shiba-brown.svg" alt="Brown" width="15%">
-  <img src="assets/themes/shiba-green.svg" alt="Green" width="15%">
-  <img src="assets/themes/shiba-purple.svg" alt="Purple" width="15%">
+  <img src="assets/themes/shiba-red-256.png" alt="Red" width="15%">
+  <img src="assets/themes/shiba-blue-256.png" alt="Blue" width="15%">
+  <img src="assets/themes/shiba-brown-256.png" alt="Brown" width="15%">
+  <img src="assets/themes/shiba-green-256.png" alt="Green" width="15%">
+  <img src="assets/themes/shiba-purple-256.png" alt="Purple" width="15%">
 </p>
 
 ## Screenshots
