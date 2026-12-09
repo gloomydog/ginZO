@@ -10,13 +10,24 @@ Linux only for now. The interface is available in English and Japanese.
 > **ginZO is alpha software.** Expect bugs and breaking changes, including to local storage.
 > Don't rely on it as your only Matrix client, and keep your recovery key somewhere safe.
 
-<img src="assets/icon.svg" alt="ginZO" width="256">
+<p>
+  <img src="assets/icon.svg" alt="ginZO" width="15%">
+  <img src="assets/themes/shiba-red.svg" alt="Red" width="15%">
+  <img src="assets/themes/shiba-blue.svg" alt="Blue" width="15%">
+  <img src="assets/themes/shiba-brown.svg" alt="Brown" width="15%">
+  <img src="assets/themes/shiba-green.svg" alt="Green" width="15%">
+  <img src="assets/themes/shiba-purple.svg" alt="Purple" width="15%">
+</p>
 
 ## Screenshots
 
 <p>
   <img src="assets/screenshots/login.png" alt="Sign-in" width="49%">
   <img src="assets/screenshots/chat.png" alt="Chat" width="49%">
+</p>
+<p>
+  <img src="assets/screenshots/search-red-light.png" alt="Message search (Red, light)" width="49%">
+  <img src="assets/screenshots/room-settings-green.png" alt="Room settings (Green, dark)" width="49%">
 </p>
 
 ## Features

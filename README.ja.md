@@ -8,13 +8,24 @@ Matrix 用のデスクトップクライアント（Linux）。エンドツー�
 > **ginZO はアルファ版です。** バグや、ローカルデータを含む互換性のない変更がありえます。
 > 唯一の Matrix クライアントとして頼らず、リカバリーキーは安全な場所に保管してください。
 
-<img src="assets/icon.svg" alt="ginZO" width="256">
+<p>
+  <img src="assets/icon.svg" alt="ginZO" width="15%">
+  <img src="assets/themes/shiba-red.svg" alt="赤" width="15%">
+  <img src="assets/themes/shiba-blue.svg" alt="青" width="15%">
+  <img src="assets/themes/shiba-brown.svg" alt="茶" width="15%">
+  <img src="assets/themes/shiba-green.svg" alt="緑" width="15%">
+  <img src="assets/themes/shiba-purple.svg" alt="紫" width="15%">
+</p>
 
 ## スクリーンショット
 
 <p>
   <img src="assets/screenshots/login.png" alt="サインイン画面" width="49%">
   <img src="assets/screenshots/chat.png" alt="チャット画面" width="49%">
+</p>
+<p>
+  <img src="assets/screenshots/search-red-light.png" alt="メッセージ検索（赤・ライト）" width="49%">
+  <img src="assets/screenshots/room-settings-green.png" alt="ルーム設定（緑・ダーク）" width="49%">
 </p>
 
 ## ダウンロード
