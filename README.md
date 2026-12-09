@@ -39,6 +39,7 @@ Linux only for now. The interface is available in English and Japanese.
 - Formatted messages are displayed with their formatting (headings, bold, quotes, lists, code; external images are never loaded)
 - **Markdown** formatting (`**bold**`, `` `code` ``, quotes, lists; raw HTML is never sent as markup) and **@mentions** with completion from the room's members
 - **Invites**: join or decline, or decline and ignore the sender; **ignore users** (managed in Settings → Privacy)
+- **Find people, invite and start chats**: search the server's user directory by name or enter a full `@name:server`; invite to the current room (👤＋ Invite, room menu or `/invite`) or start an encrypted one-to-one chat (＋ → Start a chat…, "Message …" on a message, or `/dm`). An existing chat with that person is reused. In low-metadata mode the directory isn't searched: enter the full ID
 - **Polls** (📊 button next to the message box; open or closed results; vote, end), **pinned messages**, **forwarding** to another room (with a warning when the target isn't encrypted)
 - Per-room **drafts**, kept only in memory and wiped when the app locks
 - **Reactions** and **custom emoji / stickers (MSC2545 image packs)**
@@ -114,7 +115,7 @@ To look at the interface without a server or any local data: `GINZO_DEMO=1 cargo
 - Settings → Account: profile picture, display name, email and phone; Settings → Notifications: desktop notifications
 - Settings → Security → Export room keys; Settings → Devices: session ID and session key
 - Settings → Appearance → Language: English / 日本語
-- Commands: `/me`, `/join #room:server`, `/leave`, `/file`, `/poll question | option | option`, `/plain text`, `/verify`, `/lowmeta on|off`, `/help`
+- Commands: `/me`, `/join #room:server`, `/leave`, `/invite @user:server`, `/dm @user:server`, `/file`, `/poll question | option | option`, `/plain text`, `/verify`, `/lowmeta on|off`, `/help`
 
 ## Japanese / CJK input (IME)
 

@@ -153,8 +153,11 @@ Arch Linux・KDE Plasma（Wayland）で、配布用ビルド（`cargo build --pr
 - `@` に続けて名前の一部を入力するとメンバーの候補が出る（↑↓ で選び Tab / Enter で決定、Esc で閉じる）。m.mentions を付けて送るので相手に通知が届く。メンバー一覧は @ を入力したルームでだけ読み込む
 - 送らずに別のルームへ移ると、ルームごとに下書きとして残る。下書きはメモリ上だけで、ロック・終了で消える
 
-## 招待・無視・投票
+## 招待・会話・無視・投票
 - 届いた招待はルーム一覧の上に表示。Join（参加）/ Decline（拒否）/ ⋯ → 断って招待した人を無視
+- ユーザー検索：名前か `@名前:サーバー` でサーバーのユーザー一覧を検索（多くのサーバーは同じルームか同じサーバーの人しか出さないので、見つからなければ完全な ID を入力）。低メタデータモードでは一覧を検索せず、ID の直接入力のみ
+- 招待：ルーム上部の 👤＋ Invite、ルーム一覧の右クリック → Invite people…、`/invite @user:server`
+- 1 対 1 の会話（DM）：＋ → Start a chat…、メッセージの右クリック → Message ○○、`/dm @user:server`。その人との DM が既にあればそれを開き、無ければ暗号化したルームを作って招待
 - 無視したユーザーのメッセージと招待は表示されない（相手には知らされない）。⚙ Settings → Privacy → Ignored users で解除
 - 投票（MSC3381）：入力欄の 📊 ボタン（公開投票／締め切りまで結果を隠す非公開投票を選べる）、`/poll 質問 | 選択肢1 | 選択肢2`、またはコマンドパレットの「Create a poll…」。選択肢を押して投票（押し直すと変更）。自分の投票は右クリック → End poll で締め切り
 
@@ -180,7 +183,7 @@ Arch Linux・KDE Plasma（Wayland）で、配布用ビルド（`cargo build --pr
 
 ## 操作
 - Ctrl+K：コマンドパレット（ルーム検索・各種操作） / Alt+↑↓：ルーム切替 / Ctrl+,：設定 / Esc：閉じる
-- 入力欄のコマンド：/me /join /leave /file /poll /plain /verify /lowmeta on|off /settings /alerts /help（//text で / から始まる文を送信）
+- 入力欄のコマンド：/me /join /leave /invite /dm /file /poll /plain /verify /lowmeta on|off /settings /alerts /help（//text で / から始まる文を送信）
 
 ## データの場所
 ~/.local/share/ginzo/ （vault.json と accounts/。どちらも暗号化済み）
