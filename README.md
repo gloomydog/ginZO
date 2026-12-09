@@ -66,14 +66,14 @@ Each file has a `.sha256` file next to it: `sha256sum -c <file>.sha256`
 **Debian / Ubuntu** (`.deb`, built on Ubuntu 24.04: needs glibc 2.39 or newer, e.g. Ubuntu 24.04+ or Debian 13+):
 
 ```sh
-sudo apt install ./ginzo_0.3.1-1_amd64.deb
+sudo apt install ./ginzo_0.4.0-1_amd64.deb
 ```
 
-**Binary** ([`ginzo-0.3.1-x86_64-linux.tar.gz`](https://github.com/gloomydog/ginZO/releases/tag/v0.3.1), built on Arch Linux with fat LTO): it needs **glibc 2.43 or newer** (e.g. current Arch Linux) and **SQLite 3** (`libsqlite3`).
+**Binary** ([`ginzo-0.4.0-x86_64-linux.tar.gz`](https://github.com/gloomydog/ginZO/releases/tag/v0.4.0), built on Arch Linux with fat LTO): it needs **glibc 2.43 or newer** (e.g. current Arch Linux) and **SQLite 3** (`libsqlite3`).
 
 ```sh
-tar xzf ginzo-0.3.1-x86_64-linux.tar.gz
-cd ginzo-0.3.1-x86_64-linux
+tar xzf ginzo-0.4.0-x86_64-linux.tar.gz
+cd ginzo-0.4.0-x86_64-linux
 ./ginzo
 # optional: add it to your application menu
 install -Dm755 ginzo ~/.local/bin/ginzo

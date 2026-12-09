@@ -23,14 +23,14 @@ x86_64 Linux 用のパッケージを [Releases](https://github.com/gloomydog/gi
 
 **Debian / Ubuntu**（`.deb`。Ubuntu 24.04 でビルドしたので glibc 2.39 以上が必要：Ubuntu 24.04 以降、Debian 13 以降など）
 ```sh
-sudo apt install ./ginzo_0.3.1-1_amd64.deb
+sudo apt install ./ginzo_0.4.0-1_amd64.deb
 ```
 
-**バイナリ**（[`ginzo-0.3.1-x86_64-linux.tar.gz`](https://github.com/gloomydog/ginZO/releases/tag/v0.3.1)。Arch Linux で fat LTO ビルド）
+**バイナリ**（[`ginzo-0.4.0-x86_64-linux.tar.gz`](https://github.com/gloomydog/ginZO/releases/tag/v0.4.0)。Arch Linux で fat LTO ビルド）
 **glibc 2.43 以上**（今の Arch Linux など）と **SQLite 3**（libsqlite3）が必要。
 ```sh
-tar xzf ginzo-0.3.1-x86_64-linux.tar.gz
-cd ginzo-0.3.1-x86_64-linux
+tar xzf ginzo-0.4.0-x86_64-linux.tar.gz
+cd ginzo-0.4.0-x86_64-linux
 ./ginzo
 # アプリ一覧に登録する場合
 install -Dm755 ginzo ~/.local/bin/ginzo

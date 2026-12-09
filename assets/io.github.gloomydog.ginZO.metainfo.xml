@@ -52,6 +52,21 @@
     <category>InstantMessaging</category>
   </categories>
   <releases>
+    <release version="0.4.0" date="2026-12-09">
+      <description>
+        <p>Room settings and moderation, public room directory, message search, image paste, stable polls and color themes.</p>
+      </description>
+    </release>
+    <release version="0.3.1" date="2026-12-09">
+      <description>
+        <p>User search, invites and direct messages.</p>
+      </description>
+    </release>
+    <release version="0.3.0" date="2026-12-09">
+      <description>
+        <p>Markdown, mentions, invites, polls, pinned messages, forwarding and QR verification.</p>
+      </description>
+    </release>
     <release version="0.2.1" date="2026-12-08">
       <description>
         <p>Packaging: .deb and Flatpak builds.</p>
