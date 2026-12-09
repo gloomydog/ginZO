@@ -353,6 +353,21 @@ impl App {
                 disclosed: true,
             });
         }
+        if opt("invite") || opt("dm") {
+            let list: Vec<crate::Member> = [("@alice:example.org", "Alice"), ("@alan:matrix.org", "Alan Smith"), ("@alva:example.org", "Alva")]
+                .iter()
+                .map(|(id, name)| crate::Member { id: (*id).try_into().unwrap(), name: (*name).into() })
+                .collect();
+            self.user_results = Some(("al".into(), list.clone()));
+            self.dialog = Some(crate::Dialog::FindUser {
+                room: if opt("invite") { Some(room.clone()) } else { None },
+                query: "al".into(),
+                pick: Some(list[1].clone()),
+                edited: 0.0,
+                searched: "al".into(),
+                focus: false,
+            });
+        }
         if opt("ignore") {
             self.confirm_ignore = Some(bob.clone());
         }

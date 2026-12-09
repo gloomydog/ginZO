@@ -394,6 +394,8 @@ enum MsgAct {
     Pin(OwnedEventId, bool),
     /// 送信者を無視する（確認を出す）
     Ignore(OwnedUserId),
+    /// 送信者と 1 対 1 で話す
+    Dm(OwnedUserId),
     /// 投票の選択肢を押した (投票, 選択肢の ID)
     Vote(OwnedEventId, String),
     EndPoll(OwnedEventId),
@@ -435,6 +437,10 @@ enum Action {
     SwitchAccount(String),
     AddAccount,
     NewPoll,
+    /// 1 対 1 の会話を始める（ユーザー検索）
+    StartChat,
+    /// 表示中のルームに招待する
+    Invite,
 }
 
 /// 右上に一定時間だけ出す通知
@@ -482,6 +488,9 @@ enum Dialog {
     /// メッセージの転送先を選ぶ（text は編集後の本文）
     Forward { from: OwnedRoomId, event_id: OwnedEventId, text: Option<String>, query: String, pick: Option<OwnedRoomId> },
     NewPoll { question: String, answers: Vec<String>, disclosed: bool },
+    /// ユーザーを探して招待する（room が None なら 1 対 1 の会話を始める）
+    /// edited は最後に入力した時刻、searched は最後に検索した語
+    FindUser { room: Option<OwnedRoomId>, query: String, pick: Option<Member>, edited: f64, searched: String, focus: bool },
 }
 
 /// 入力中の @ メンションの候補
@@ -534,6 +543,8 @@ const HELP: &[(&str, &str)] = &[
     ("/me <text>", "Send an action message"),
     ("/join <#alias:server>", "Join a room"),
     ("/leave", "Leave the current room"),
+    ("/invite @user:server", "Invite someone to the current room"),
+    ("/dm @user:server", "Start an encrypted one-to-one chat"),
     ("/file", "Send an image, video or file"),
     ("/poll [question | option | option …]", "Create a poll"),
     ("/plain <text>", "Send without Markdown formatting"),
@@ -706,6 +717,8 @@ struct App {
     /// 無視しているユーザー
     ignored: Vec<OwnedUserId>,
     confirm_ignore: Option<OwnedUserId>,
+    /// ユーザー検索の結果（検索した語, 結果）
+    user_results: Option<(String, Vec<Member>)>,
     /// ピン留めされたメッセージ（読み込んだときのピンの並びと一緒に）
     pinned: HashMap<OwnedRoomId, (Vec<OwnedEventId>, Option<Vec<Msg>>)>,
     show_pinned: bool,
@@ -816,6 +829,7 @@ impl App {
             drafts: HashMap::new(),
             ignored: Vec::new(),
             confirm_ignore: None,
+            user_results: None,
             pinned: HashMap::new(),
             show_pinned: false,
         }
@@ -870,6 +884,7 @@ impl App {
         self.mention = None;
         self.pinned.clear();
         self.confirm_ignore = None;
+        self.user_results = None;
         self.reply_to = None;
         self.editing = None;
         self.confirm_delete = None;
@@ -1363,6 +1378,7 @@ impl App {
                 self.members.insert(room, list);
             }
             Ev::Ignored(list) => self.ignored = list,
+            Ev::UserResults { term, list } => self.user_results = Some((term, list)),
             Ev::Message { .. } | Ev::History { .. } | Ev::Preview { .. } | Ev::Emote { .. } | Ev::Pinned { .. }
                 if self.locked => {}
             Ev::Pinned { room, msgs } => {
@@ -1450,6 +1466,7 @@ impl App {
             }
             MsgAct::Pin(id, pin) => self.cmd(Cmd::SetPinned { room, event_id: id, pin }),
             MsgAct::Ignore(user) => self.confirm_ignore = Some(user),
+            MsgAct::Dm(user) => self.cmd(Cmd::StartDm { user }),
             MsgAct::Vote(poll, answer) => {
                 let Some(m) = find(self, &poll) else { return };
                 let Some(p) = &m.poll else { return };
@@ -1966,6 +1983,18 @@ impl App {
                 }
             }
             "join" if !arg.is_empty() => self.cmd(Cmd::Join { target: arg.to_owned() }),
+            "invite" => {
+                if let Some(room) = need_room(self) {
+                    match OwnedUserId::try_from(arg) {
+                        Ok(user) => self.cmd(Cmd::Invite { room, user }),
+                        Err(_) => self.open_find_user(Some(room)),
+                    }
+                }
+            }
+            "dm" | "msg" => match OwnedUserId::try_from(arg) {
+                Ok(user) => self.cmd(Cmd::StartDm { user }),
+                Err(_) => self.open_find_user(None),
+            },
             "leave" => {
                 if let Some(room) = need_room(self) {
                     self.cmd(Cmd::Leave { room });
@@ -1996,6 +2025,19 @@ impl App {
                 self.input = text;
             }
         }
+    }
+
+    /// ユーザー検索の窓を開く（room があればそのルームへの招待、無ければ 1 対 1 の会話）
+    fn open_find_user(&mut self, room: Option<OwnedRoomId>) {
+        self.user_results = None;
+        self.dialog = Some(Dialog::FindUser {
+            room,
+            query: String::new(),
+            pick: None,
+            edited: 0.0,
+            searched: String::new(),
+            focus: true,
+        });
     }
 
     /// 左の一覧に出すルーム（スペース自体は除き、選んだスペースで絞り込む）
@@ -2032,6 +2074,8 @@ impl App {
         v.extend([
             (t("Send image / video / file…").to_owned(), Action::SendFile),
             (t("Join a room…").to_owned(), Action::Join),
+            (t("Start a chat…").to_owned(), Action::StartChat),
+            (t("Invite people to this room…").to_owned(), Action::Invite),
             (t("Leave current room").to_owned(), Action::Leave),
             (t("Verify this device").to_owned(), Action::Verify),
             (t("Settings").to_owned(), Action::Settings),
@@ -2127,6 +2171,11 @@ impl App {
                     in_space: self.space.is_some(),
                 })
             }
+            Action::StartChat => self.open_find_user(None),
+            Action::Invite => match self.selected.clone() {
+                Some(room) => self.open_find_user(Some(room)),
+                None => self.toast(t("Select a room first").into()),
+            },
             Action::NewPoll => {
                 if self.selected.is_some() {
                     self.dialog = Some(Dialog::NewPoll { question: String::new(), answers: vec![String::new(), String::new()], disclosed: true });
@@ -3173,6 +3222,11 @@ impl App {
         let dialog = &mut dialog_owned;
         let mut open = true;
         let mut done: Option<Cmd> = None;
+        // ユーザー検索（窓は開いたまま）
+        let mut search: Option<String> = None;
+        let low_meta = self.settings.low_metadata;
+        let user_results = self.user_results.as_ref();
+        let now = ctx.input(|i| i.time);
         let rooms: Vec<(OwnedRoomId, String)> = self
             .rooms
             .iter()
@@ -3214,6 +3268,8 @@ impl App {
             Dialog::AddToSpace { .. } => t("Add rooms to space"),
             Dialog::Forward { .. } => t("Forward message"),
             Dialog::NewPoll { .. } => t("Create a poll"),
+            Dialog::FindUser { room: None, .. } => t("Start a chat"),
+            Dialog::FindUser { room: Some(_), .. } => t("Invite people"),
         };
         egui::Window::new(title)
             .open(&mut open)
@@ -3347,6 +3403,82 @@ impl App {
                         }
                     }
                 }
+                Dialog::FindUser { room, query, pick, edited, searched, focus } => {
+                    if let Some(r) = room {
+                        let name = rooms.iter().find(|(id, _)| id == r).map(|(_, n)| n.as_str()).unwrap_or(r.as_str());
+                        ui.label(tf("Invite someone to {}", &[&name]));
+                    } else {
+                        ui.label(t("Start an end-to-end encrypted one-to-one chat."));
+                    }
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(query)
+                            .hint_text(if low_meta { t("@name:server") } else { t("Name or @name:server") })
+                            .desired_width(340.0),
+                    );
+                    if std::mem::take(focus) {
+                        resp.request_focus();
+                    }
+                    if resp.changed() {
+                        *edited = now;
+                        *pick = None;
+                    }
+                    let q = query.trim();
+                    // 打ち終わってから少し待って検索する（1 文字ごとにサーバーへ送らない）
+                    if !low_meta && q.chars().count() >= 2 && q != searched {
+                        if now - *edited >= 0.5 {
+                            *searched = q.to_owned();
+                            search = Some(q.to_owned());
+                        } else {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                        }
+                    }
+                    let mut list: Vec<Member> = Vec::new();
+                    // 完全な ID が入力されたら、検索結果に無くてもそのまま選べる
+                    if let Ok(id) = OwnedUserId::try_from(q) {
+                        list.push(Member { name: id.to_string(), id });
+                    }
+                    let fresh = user_results.filter(|(term, _)| !low_meta && term == searched && !searched.is_empty());
+                    if let Some((_, found)) = fresh {
+                        for m in found {
+                            if !list.iter().any(|x| x.id == m.id) {
+                                list.push(m.clone());
+                            }
+                        }
+                    }
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        ui.set_width(340.0);
+                        for m in &list {
+                            let sel = pick.as_ref().is_some_and(|p| p.id == m.id);
+                            let label = if m.name == m.id.as_str() { m.name.clone() } else { format!("{}  ({})", m.name, m.id) };
+                            if ui.add(egui::Button::selectable(sel, label).truncate()).clicked() {
+                                *pick = Some(m.clone());
+                            }
+                        }
+                        if list.is_empty() {
+                            if low_meta {
+                                ui.weak(t("Low-metadata mode: the user directory isn't searched. Enter the full ID."));
+                            } else if q.chars().count() >= 2 && fresh.is_some() {
+                                ui.weak(t("No users found. Servers usually only list people who share a room with you or are on the same server; try the full ID."));
+                            } else if q.chars().count() >= 2 {
+                                ui.weak(t("Searching…"));
+                            } else {
+                                ui.weak(t("Type a name, or a full ID like @name:matrix.org"));
+                            }
+                        }
+                    });
+                    ui.separator();
+                    let label = if room.is_some() { t("Invite") } else { t("Start chat") };
+                    let go = ui.add_enabled(pick.is_some(), egui::Button::new(label)).clicked()
+                        || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && list.len() == 1);
+                    if go {
+                        if let Some(user) = pick.clone().map(|m| m.id).or_else(|| list.first().map(|m| m.id.clone())) {
+                            done = Some(match room {
+                                Some(room) => Cmd::Invite { room: room.clone(), user },
+                                None => Cmd::StartDm { user },
+                            });
+                        }
+                    }
+                }
                 Dialog::AddToSpace { space, picks } => {
                     pick_list(ui, picks, &space_children);
                     ui.separator();
@@ -3355,6 +3487,9 @@ impl App {
                     }
                 }
             });
+        if let Some(term) = search {
+            self.cmd(Cmd::SearchUsers { term });
+        }
         if let Some(c) = done {
             self.cmd(c);
         } else if open && self.dialog.is_none() {
@@ -3734,6 +3869,10 @@ impl App {
                 ui.heading(&heading);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.menu_button("＋", |ui| {
+                        if ui.button(t("Start a chat…")).clicked() {
+                            action = Some(Action::StartChat);
+                            ui.close();
+                        }
                         if ui.button(t("Create a room…")).clicked() {
                             action = Some(Action::NewRoom);
                             ui.close();
@@ -3815,6 +3954,17 @@ impl App {
                                 self.cmd(Cmd::RemoveFromSpace { space: sp.clone(), room: r.id.clone() });
                                 ui.close();
                             }
+                        }
+                        if ui.button(t("Invite people…")).clicked() {
+                            new_dialog = Some(Dialog::FindUser {
+                                room: Some(r.id.clone()),
+                                query: String::new(),
+                                pick: None,
+                                edited: 0.0,
+                                searched: String::new(),
+                                focus: true,
+                            });
+                            ui.close();
                         }
                         if ui.button(t("Leave room")).clicked() {
                             self.cmd(Cmd::Leave { room: r.id.clone() });
@@ -4064,6 +4214,7 @@ impl App {
         let mut cmds = Vec::new();
         let mut acts: Vec<MsgAct> = Vec::new();
         let mut open_restore = false;
+        let mut invite_here = false;
         egui::CentralPanel::default().show(ui, |ui| {
             let Some(room) = &self.selected else {
                 if self.decoy || self.rooms.is_empty() {
@@ -4089,6 +4240,11 @@ impl App {
                         t("🔓 Not encrypted — the server can read this room"),
                     );
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(t("👤＋ Invite")).on_hover_text(t("Invite people to this room")).clicked() {
+                        invite_here = true;
+                    }
+                });
             });
             let pinned_ids = self.rooms.iter().find(|r| &r.id == room).map(|r| r.pinned.clone()).unwrap_or_default();
             if !pinned_ids.is_empty() {
@@ -4242,6 +4398,9 @@ impl App {
         self.ignore_modal(ui.ctx());
         if let Some(t) = self.copy.take() {
             ui.ctx().copy_text(t);
+        }
+        if invite_here {
+            self.run(Action::Invite);
         }
         if open_restore {
             self.show_settings = true;
@@ -5169,6 +5328,9 @@ fn message_ui(ui: &mut egui::Ui, m: &Msg, who: &Who, cx: &mut MsgCx) {
         }
         if !who.own {
             ui.separator();
+            if ui.button(tf("💬  Message {}", &[&who.name])).clicked() {
+                acts.push(MsgAct::Dm(m.sender_id.clone()));
+            }
             if ui.button(tf("🚫  Ignore {}…", &[&who.name])).clicked() {
                 acts.push(MsgAct::Ignore(m.sender_id.clone()));
             }

@@ -99,6 +99,12 @@ pub enum Cmd {
     DeclineInvite { room: OwnedRoomId, ignore: Option<OwnedUserId> },
     /// メンション補完のため、ルームのメンバーを読む
     LoadMembers { room: OwnedRoomId },
+    /// サーバーのユーザー一覧（user directory）を検索する
+    SearchUsers { term: String },
+    /// ルームに招待する
+    Invite { room: OwnedRoomId, user: OwnedUserId },
+    /// 1 対 1 の会話を開く（無ければ暗号化したルームを作って招待する）
+    StartDm { user: OwnedUserId },
     /// ユーザーを無視する（その人のメッセージと招待がサーバーから届かなくなる）
     IgnoreUser { user: OwnedUserId },
     UnignoreUser { user: OwnedUserId },
@@ -533,6 +539,8 @@ pub enum Ev {
     Rooms(Vec<RoomEntry>),
     Invites(Vec<InviteEntry>),
     Members { room: OwnedRoomId, list: Vec<Member> },
+    /// ユーザー検索の結果（term は検索した語）
+    UserResults { term: String, list: Vec<Member> },
     /// 無視しているユーザー
     Ignored(Vec<OwnedUserId>),
     /// ピン留めされたメッセージ（ピン留めの順）
@@ -1544,6 +1552,62 @@ pub async fn run(
                                 ui.send(Ev::Members { room, list });
                             }
                             Err(e) => ui.send(Ev::Status(i18n::tf("Error: could not load the members: {}", &[&e]))),
+                        }
+                    });
+                }
+                Cmd::SearchUsers { term } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let ui = ui.clone();
+                    tokio::spawn(async move {
+                        match c.search_users(&term, 20).await {
+                            Ok(res) => {
+                                let me = c.user_id().map(|u| u.to_owned());
+                                let list = res
+                                    .results
+                                    .into_iter()
+                                    .filter(|u| Some(&u.user_id) != me.as_ref())
+                                    .map(|u| Member { name: u.display_name.unwrap_or_else(|| u.user_id.to_string()), id: u.user_id })
+                                    .collect();
+                                ui.send(Ev::UserResults { term, list });
+                            }
+                            Err(e) => {
+                                ui.send(Ev::UserResults { term, list: Vec::new() });
+                                ui.send(Ev::Status(i18n::tf("Error: could not search users: {}", &[&e])));
+                            }
+                        }
+                    });
+                }
+                Cmd::Invite { room, user } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    let r = c.get_room(&room).ok_or(anyhow::anyhow!(t("Unknown room")))?;
+                    let ui = ui.clone();
+                    tokio::spawn(async move {
+                        match r.invite_user_by_id(&user).await {
+                            Ok(()) => ui.send(Ev::Status(i18n::tf("Invited {}", &[&user]))),
+                            Err(e) => ui.send(Ev::Status(i18n::tf("Error: could not invite {}: {}", &[&user, &e]))),
+                        }
+                    });
+                }
+                Cmd::StartDm { user } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    if c.user_id() == Some(user.as_ref()) {
+                        anyhow::bail!("{}", t("You can't start a chat with yourself"));
+                    }
+                    // 既にあればそれを開く
+                    if let Some(r) = c.get_dm_room(&user) {
+                        ui.send(Ev::OpenRoom(r.room_id().to_owned()));
+                        return Ok(());
+                    }
+                    let ui = ui.clone();
+                    tokio::spawn(async move {
+                        ui.send(Ev::Status(i18n::tf("Starting a chat with {}…", &[&user])));
+                        match c.create_dm(&user).await {
+                            Ok(r) => {
+                                send_rooms(&c, &ui).await;
+                                ui.send(Ev::OpenRoom(r.room_id().to_owned()));
+                                ui.send(Ev::Status(i18n::tf("Invited {} to a new encrypted chat", &[&user])));
+                            }
+                            Err(e) => ui.send(Ev::Status(i18n::tf("Error: could not start a chat with {}: {}", &[&user, &e]))),
                         }
                     });
                 }
