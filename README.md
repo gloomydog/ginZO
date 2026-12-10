@@ -32,7 +32,8 @@ Linux only for now. The interface is available in English and Japanese.
 
 ## Features
 
-- **End-to-end encryption** with device verification (QR code or emoji), key backup and recovery keys
+- **End-to-end encryption** with device verification (QR code or emoji), key backup and recovery keys.
+  New accounts get their signing keys automatically; existing keys are never replaced
 - **Invisible Cryptography (MSC4153)**: messages from devices their owner hasn't verified are hidden,
   and room keys are only shared with cross-signed devices
 - **Sign in with OAuth 2.0** (next-gen Matrix auth) or a password on older servers; **multiple accounts**
