@@ -170,6 +170,8 @@ pub enum Cmd {
     CheckLock { passphrase: Zeroizing<String> },
     /// 回復キーを作り、鍵のバックアップを始める
     SetupBackup,
+    /// アカウントの署名鍵を作る（サーバーがパスワードを求めたとき）
+    SetupIdentity { password: Zeroizing<String> },
     ListDevices,
     /// 自分の端末をサーバーから削除（多くのサーバーはアカウントのパスワードが必要）
     DeleteDevice { device: OwnedDeviceId, password: Option<Zeroizing<String>> },
@@ -247,6 +249,10 @@ pub struct Media {
 /// メッセージ送信元の信頼状態
 #[derive(Clone, PartialEq)]
 pub enum Trust {
+    /// 暗号化されているが、この端末では復号できない
+    Locked,
+    /// 復号できたが、鍵をバックアップやファイルから取り出したので、送信者を確かめられない
+    Restored,
     /// 暗号化されていない
     Plain,
     /// 暗号化され、送信者を検証済み
@@ -586,6 +592,8 @@ pub enum Ev {
     Devices(Vec<DeviceRow>),
     /// 端末の削除にパスワードが必要
     DeviceNeedsPassword(OwnedDeviceId),
+    /// 署名鍵を登録するのに、サーバーがパスワードを求めている
+    IdentityNeedsPassword,
     /// ホームサーバーとの TLS で合意した鍵交換方式（Err は確認失敗）
     Tls(Result<String, String>),
     Alert(Alert),
@@ -1012,6 +1020,9 @@ async fn switch_to(dir: &str, sessions: &mut Sessions, ui: &Ui, vs: &SharedVault
     send_accounts(sessions, ui);
     let strict = load_settings().strict_pq;
     tokio::spawn(async move {
+        if let Err(e) = setup_identity(&c, &tui, None).await {
+            tui.send(Ev::Status(i18n::tf("Error: {}", &[&e])));
+        }
         send_recovery(&c, &tui).await;
         let acc = c.account();
         let name = acc.get_display_name().await.ok().flatten();
@@ -1361,6 +1372,10 @@ pub async fn run(
                         }
                         send_recovery(&c, &ui).await;
                     });
+                }
+                Cmd::SetupIdentity { password } => {
+                    let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
+                    setup_identity(&c, &ui, Some(password)).await?;
                 }
                 Cmd::ListDevices => {
                     let c = client.ok_or(anyhow::anyhow!(t("Not logged in")))?;
@@ -2637,6 +2652,38 @@ async fn send_devices(c: &Client, ui: &Ui) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// まだ一度も作られていないアカウントにだけ、クロス署名の鍵を作る。
+/// 鍵が無いと暗号化メッセージを送れない。すでにある鍵は決して置き換えない
+async fn setup_identity(c: &Client, ui: &Ui, password: Option<Zeroizing<String>>) -> anyhow::Result<()> {
+    use matrix_sdk::ruma::api::client::uiaa;
+    let me = c.user_id().ok_or(anyhow::anyhow!("Unknown user_id"))?.to_owned();
+    let enc = c.encryption();
+    if enc.request_user_identity(&me).await?.is_some() {
+        return Ok(());
+    }
+    if let Err(e) = enc.bootstrap_cross_signing(None).await {
+        let Some(info) = e.as_uiaa_response() else { return Err(e.into()) };
+        let Some(pw) = password else {
+            ui.send(Ev::IdentityNeedsPassword);
+            return Ok(());
+        };
+        let mut auth = uiaa::Password::new(
+            uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(me.to_string())),
+            pw.to_string(),
+        );
+        auth.session = info.session.clone();
+        if let Err(e) = enc.bootstrap_cross_signing(Some(uiaa::AuthData::Password(auth))).await {
+            if e.as_uiaa_response().is_some() {
+                ui.send(Ev::IdentityNeedsPassword);
+                anyhow::bail!(t("wrong password"));
+            }
+            return Err(e.into());
+        }
+    }
+    send_own_device(c, ui).await;
+    Ok(())
+}
+
 async fn delete_device(
     c: &Client,
     ui: &Ui,
@@ -3013,7 +3060,7 @@ async fn start(
                         ev.sender.clone(),
                         u64::from(ev.origin_server_ts.0),
                         UTD.into(),
-                        Trust::Plain,
+                        Trust::Locked,
                     );
                     notify_message(&client, &room, &ui, since, &m).await;
                     ui.send(Ev::Message { room: room.room_id().to_owned(), msg: m });
@@ -3498,6 +3545,7 @@ fn trust_of(enc: Option<&EncryptionInfo>) -> Trust {
             VerificationLevel::UnsignedDevice => Trust::Insecure(
                 t("Sent from a device its owner has not verified").into(),
             ),
+            VerificationLevel::None(matrix_sdk::deserialized_responses::DeviceLinkProblem::InsecureSource) => Trust::Restored,
             VerificationLevel::None(_) => {
                 Trust::Insecure(t("Sent from an unknown or deleted device").into())
             }
@@ -3835,7 +3883,7 @@ fn timeline_to_msg(ev: &TimelineEvent) -> Option<Msg> {
             m
         }
         AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomEncrypted(_)) => {
-            Msg::new(event_id, sender_id, ts, if untrusted { UTD_UNTRUSTED } else { UTD }.into(), trust)
+            Msg::new(event_id, sender_id, ts, if untrusted { UTD_UNTRUSTED } else { UTD }.into(), Trust::Locked)
         }
         _ => return None,
     })

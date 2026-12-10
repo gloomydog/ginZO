@@ -816,6 +816,11 @@ const JA_TABLE: &[(&str, &str)] = &[
     ("This message can't be forwarded", "このメッセージは転送できません"),
     ("Send without Markdown formatting", "Markdown の書式を付けずに送る"),
     ("Mention someone (Tab or Enter to pick)", "メンション（Tab か Enter で選ぶ）"),
+    ("Encrypted. The key came from a backup or a file, so the sender can't be confirmed", "暗号化されています。鍵をバックアップやファイルから取り出したため、送信者は確認できません"),
+    ("Encrypted messages can't be sent until this is set up. Your server needs your account password.", "設定が済むまで、暗号化メッセージを送れません。サーバーがアカウントのパスワードを求めています。"),
+    ("Account password", "アカウントのパスワード"),
+    ("Set up", "設定する"),
+    ("Set up encryption", "暗号化の設定"),
 ];
 
 #[cfg(test)]

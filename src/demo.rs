@@ -117,6 +117,9 @@ impl App {
                 // 見た目と行き先が違う、国際化ドメインの http リンク
                 self.pending_link = Some("http://pаypal.com@xn--pypal-4ve.example/login".into());
             }
+            if v.contains("identity") {
+                self.identity_pass = Some(Default::default());
+            }
             if v.contains("newkey") {
                 self.new_recovery_key = Some(zeroize::Zeroizing::new("EsTj 3yST y93F SLpB jJsz eAXc 2XzA ygD3 w69H fGaN TKBj jXEd".into()));
             }
@@ -197,7 +200,7 @@ impl App {
         let msgs = vec![
             msg(&alice, day + 50 * min, "Hi! Did the new build work for you?", Trust::Verified, None),
             msg(&me, day + 48 * min, "Yes, it runs fine now.", Trust::Verified, None),
-            msg(&bob, 41 * min, crate::backend::UTD, Trust::Unverified, None),
+            msg(&bob, 41 * min, crate::backend::UTD, Trust::Locked, None),
             msg(&bob, 40 * min, "Good morning everyone", Trust::Unverified, None),
             msg(&bob, 39 * min, "I pushed the fix for the login screen. It should now remember the homeserver, and the error message is clearer when the password is wrong. Details: https://example.org/pr/42 (see the second commit).", Trust::Unverified, None),
             msg(&alice, 20 * min, "Here's the screenshot from yesterday", Trust::Verified, Some(photo.clone())),

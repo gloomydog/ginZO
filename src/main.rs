@@ -276,9 +276,13 @@ impl RoomView {
     fn ingest(&mut self, msgs: Vec<Msg>, older: bool) {
         let mut plain = Vec::new();
         let mut actions = Vec::new();
+        // 復号できなかった表示は、あとから復号できた版が届いたら差し替える。付いていたリアクションは引き継ぐ
+        let mut unlocked: Vec<(OwnedEventId, Vec<Reaction>)> = Vec::new();
         for m in msgs {
             if !self.seen.insert(m.event_id.clone()) {
-                continue;
+                let old = self.msgs.iter().position(|o| o.event_id == m.event_id && o.trust == Trust::Locked && !o.deleted);
+                let Some(i) = old.filter(|_| m.trust != Trust::Locked) else { continue };
+                unlocked.push((m.event_id.clone(), self.msgs.remove(i).reactions));
             }
             if m.edit_of.is_some() || m.redacts.is_some() || m.reaction.is_some() || m.vote.is_some() || m.ends_poll.is_some() {
                 actions.push(m);
@@ -291,6 +295,14 @@ impl RoomView {
             self.msgs.splice(0..0, plain);
         } else {
             self.msgs.extend(plain);
+        }
+        if !unlocked.is_empty() {
+            for (id, reactions) in unlocked {
+                if let Some(m) = self.msgs.iter_mut().find(|m| m.event_id == id) {
+                    m.reactions = reactions;
+                }
+            }
+            self.msgs.sort_by_key(|m| m.ts);
         }
         for id in ids {
             if let Some(e) = self.pending_edits.remove(&id) {
@@ -820,6 +832,8 @@ struct App {
     devices_requested: bool,
     /// 削除しようとしている端末 (ID, 表示名, パスワード, パスワードが必要と分かった)
     remove_device: Option<(OwnedDeviceId, String, String, bool)>,
+    /// 署名鍵を作るためのパスワードの入力欄（サーバーが求めたときだけ開く）
+    identity_pass: Option<Zeroizing<String>>,
     /// handle() から通知を出すための時計
     now: f64,
     /// ルームごとの絵文字パック（自分のパック・全ルーム用・そのルームのもの）
@@ -961,6 +975,7 @@ impl App {
             devices: None,
             devices_requested: false,
             remove_device: None,
+            identity_pass: None,
             now: 0.0,
             packs: HashMap::new(),
             packs_requested: HashSet::new(),
@@ -1075,6 +1090,7 @@ impl App {
         self.toasts.clear();
         self.new_recovery_key = None;
         self.remove_device = None;
+        self.identity_pass = None;
         self.devices = None;
         self.devices_requested = false;
         self.clear_secrets();
@@ -1310,6 +1326,42 @@ impl App {
         }
     }
 
+    /// 暗号化に必要な署名鍵を作るため、アカウントのパスワードをきく
+    fn identity_modal(&mut self, ctx: &egui::Context) {
+        let Some(pw) = self.identity_pass.as_mut() else { return };
+        let mut close = false;
+        let mut go = false;
+        let r = egui::Modal::new(egui::Id::unique("identity")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading(t("Set up encryption"));
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(t("Encrypted messages can't be sent until this is set up. Your server needs your account password."))
+                    .wrap(),
+            );
+            ui.add_space(8.0);
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut **pw)
+                    .password(true)
+                    .hint_text(t("Account password"))
+                    .desired_width(f32::INFINITY),
+            );
+            go = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                go |= ui.button(t("Set up")).clicked();
+                close = ui.button(t("Cancel")).clicked();
+            });
+        });
+        close |= r.should_close();
+        if go && !pw.is_empty() {
+            let password = self.identity_pass.take().unwrap();
+            self.cmd(Cmd::SetupIdentity { password });
+        } else if close {
+            self.identity_pass = None;
+        }
+    }
+
     fn remove_device_modal(&mut self, ctx: &egui::Context) {
         let Some((id, name, _, needs_pw)) = self.remove_device.clone() else { return };
         let mut close = false;
@@ -1497,6 +1549,7 @@ impl App {
             }
             Ev::RecoveryKey(k) => self.new_recovery_key = Some(k),
             Ev::Devices(d) => self.devices = Some(d),
+            Ev::IdentityNeedsPassword => self.identity_pass = Some(Zeroizing::new(String::new())),
             Ev::DeviceNeedsPassword(id) => {
                 let name = self
                     .devices
@@ -1794,6 +1847,8 @@ impl App {
         self.sync_mode = None;
         self.verify_prompt_dismissed = false;
         self.own_verified = None;
+        // 開いたままだと、切り替え先のサーバーへ別のアカウントのパスワードを送ってしまう
+        self.identity_pass = None;
         self.tls = None;
         self.profiles.clear();
         self.profile_requested.clear();
@@ -5493,6 +5548,10 @@ fn trust_badge(ui: &mut egui::Ui, t: &Trust, room_encrypted: bool) {
         Trust::Unverified => {
             ui.weak("🛡").on_hover_text("Encrypted. You have not verified this sender's identity");
         }
+        Trust::Restored => {
+            ui.weak("🛡").on_hover_text(i18n::t("Encrypted. The key came from a backup or a file, so the sender can't be confirmed"));
+        }
+        Trust::Locked => {}
         Trust::Insecure(why) => {
             ui.colored_label(red, "⚠").on_hover_text(i18n::t(why));
         }
@@ -6409,6 +6468,7 @@ impl eframe::App for App {
                     self.link_modal(&ctx);
                     self.verify_prompt(&ctx);
                     self.remove_device_modal(&ctx);
+                    self.identity_modal(&ctx);
                 }
             }
         }
@@ -6495,6 +6555,25 @@ mod poll_tests {
         let p = v.msgs[0].poll.as_ref().unwrap();
         assert_eq!(p.ended, Some(300));
         assert_eq!(p.counts(), vec![1, 0]);
+    }
+
+    #[test]
+    fn decrypted_versions_replace_locked_ones() {
+        let msg = |id: &str, ts, body: &str, trust| Msg::new(ev(id), user("alice"), ts, body.into(), trust);
+        let mut v = RoomView::default();
+        v.ingest(vec![msg("a", 1, "x", Trust::Locked), msg("b", 2, "x", Trust::Locked), msg("c", 3, "plain", Trust::Verified)], true);
+        let mut r = msg("r", 4, "", Trust::Verified);
+        r.reaction = Some((ev("a"), "👍".into(), None));
+        v.ingest(vec![r], false);
+        // b は本文ではなく編集だったと、復号して初めて分かる
+        let mut edit = msg("b", 2, "new", Trust::Verified);
+        edit.edit_of = Some(ev("a"));
+        v.ingest(vec![msg("a", 1, "old", Trust::Verified), edit], true);
+        let got: Vec<_> = v.msgs.iter().map(|m| (m.event_id.clone(), m.body.as_str(), m.reactions.len())).collect();
+        assert_eq!(got, [(ev("a"), "new", 1), (ev("c"), "plain", 0)]);
+        // 復号できた版が、あとから来た復号できない版に戻されることはない
+        v.ingest(vec![msg("a", 1, "x", Trust::Locked)], true);
+        assert_eq!(v.msgs[0].body, "new");
     }
 }
 
