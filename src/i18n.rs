@@ -465,6 +465,7 @@ const JA_TABLE: &[(&str, &str)] = &[
     ("Unknown account", "不明なアカウントです"),
     ("Error: could not open {}: {}", "エラー：{} を開けませんでした：{}"),
     ("Failed to restore session: {}", "セッションを復元できませんでした：{}"),
+    ("Your data was saved by a newer version of ginZO. Please update ginZO to open it.", "データは新しいバージョンの ginZO で保存されています。開くには ginZO を更新してください。"),
     ("Failed to get session", "セッションを取得できませんでした"),
     ("Sign-in was cancelled or timed out", "サインインが取り消されたか、時間切れになりました"),
     ("No saved account", "保存されたアカウントがありません"),

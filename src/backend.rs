@@ -49,7 +49,7 @@ use crate::i18n::{self, t};
 use crate::emoji::{self, Emote, Pack, PackSource};
 use crate::net::{self, Settings};
 use crate::secure::{self, Account, KeySource, Opened, Stripped};
-use crate::vault::{AccountSecret, LogoutInfo, Revoke, StoredSession, Unlocked, Vault};
+use crate::vault::{AccountSecret, LogoutInfo, NewerVault, Revoke, StoredSession, Unlocked, Vault};
 
 /// 低メタデータモードで使う、クライアントを特定しにくい名前
 const GENERIC_NAME: &str = "Matrix client";
@@ -722,12 +722,21 @@ fn account_store(dir: &str) -> PathBuf {
 }
 fn load_vault() -> anyhow::Result<Option<Vault>> {
     match std::fs::read_to_string(vault_file()) {
-        Ok(data) => Ok(Some(serde_json::from_str(&data)?)),
+        Ok(data) => Ok(Some(Vault::parse(&data)?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
+/// 新しい ginZO が作った保管庫があるなら失敗する。
+/// サインインの前にも呼ぶ（新しい保管庫を作ると、キーリングの鍵まで置き換えてしまうため）
+fn check_vault_not_newer() -> anyhow::Result<()> {
+    match std::fs::read_to_string(vault_file()) {
+        Ok(data) => Ok(Vault::check_version(&data)?),
+        Err(_) => Ok(()),
+    }
+}
 fn save_vault(v: &Vault) -> anyhow::Result<()> {
+    check_vault_not_newer()?;
     secure::private_dir(&data_dir())?;
     secure::private_write(&vault_file(), serde_json::to_string(v)?.as_bytes())?;
     Ok(())
@@ -828,6 +837,7 @@ async fn finish_new_account(
     session: StoredSession,
     revocation: Option<String>,
 ) -> anyhow::Result<Option<String>> {
+    check_vault_not_newer()?;
     let need_new = vs.lock().unwrap().is_none();
     let created = if need_new {
         Some(match user_passphrase {
@@ -1171,7 +1181,11 @@ pub async fn run(
         Ok(false) => {}
         Err(e) => {
             ui.send(Ev::NeedLogin { keyring: keyring_available().await });
-            ui.send(Ev::Status(i18n::tf("Failed to restore session: {}", &[&e])));
+            ui.send(Ev::Status(if e.is::<NewerVault>() {
+                e.to_string()
+            } else {
+                i18n::tf("Failed to restore session: {}", &[&e])
+            }));
         }
     }
 
@@ -1189,6 +1203,7 @@ pub async fn run(
         let res: anyhow::Result<()> = async {
             match cmd {
                 Cmd::Login { hs, user, pass, passphrase } => {
+                    check_vault_not_newer()?;
                     check_https(&hs)?;
                     check_passphrase(&passphrase)?;
                     let (dir, store_key) = new_account_dir()?;
@@ -1214,6 +1229,7 @@ pub async fn run(
                     }
                 }
                 Cmd::OAuthLogin { hs, create, passphrase } => {
+                    check_vault_not_newer()?;
                     check_https(&hs)?;
                     check_passphrase(&passphrase)?;
                     let (dir, store_key) = new_account_dir()?;

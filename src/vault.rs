@@ -19,6 +19,23 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::secure::KeySource;
 
+/// 保管庫の形式の番号。古い ginZO が読むと壊れる変更（項目の追加も含む：古い版は知らない項目を
+/// 捨てて保存する）をしたら 1 つ上げ、その形式の見本を src/testdata/vault-v<番号>.json に足す。
+/// 0 は番号を付ける前（0.4.1 まで）の形式
+pub const VERSION: u64 = 1;
+
+/// 新しい ginZO が作った保管庫（この版で開いたり上書きしたりしてはいけない）
+#[derive(Debug)]
+pub struct NewerVault;
+
+impl std::fmt::Display for NewerVault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::i18n::t("Your data was saved by a newer version of ginZO. Please update ginZO to open it."))
+    }
+}
+
+impl std::error::Error for NewerVault {}
+
 // Argon2id の強さ（64 MiB・3 回）。数百ミリ秒かかる（テストでは小さくする）
 #[cfg(not(test))]
 const ARGON2_M_KIB: u32 = 64 * 1024;
@@ -181,6 +198,9 @@ struct Duress {
 
 #[derive(Serialize, Deserialize)]
 pub struct Vault {
+    /// 形式の番号（VERSION）。無いファイルは 0
+    #[serde(default)]
+    version: u64,
     pub key_source: KeySource,
     /// V をパスフレーズで包んだもの
     cipher: Vec<u8>,
@@ -202,11 +222,41 @@ pub struct Unlocked {
 }
 
 impl Vault {
+    /// vault.json の中身を読む。この版より新しい形式なら NewerVault
+    pub fn parse(json: &str) -> anyhow::Result<Self> {
+        Self::check_version(json)?;
+        let mut v: Self = serde_json::from_str(json)?;
+        // 古い形式はここで今の形に直す（0 → 1 は番号が付いただけ）。次に保存するとき新しい番号になる
+        v.version = VERSION;
+        Ok(v)
+    }
+
+    /// 番号だけを見る（新しい形式は、ほかの項目を読めるとは限らないので先に調べる）。
+    /// 壊れていて番号を読めないファイルは、ここでは問題にしない
+    pub fn check_version(json: &str) -> Result<(), NewerVault> {
+        #[derive(Deserialize)]
+        struct Head {
+            #[serde(default)]
+            version: u64,
+        }
+        match serde_json::from_str::<Head>(json) {
+            Ok(h) if h.version > VERSION => Err(NewerVault),
+            _ => Ok(()),
+        }
+    }
+
     pub fn new(key_source: KeySource, pass: &str) -> anyhow::Result<(Self, Unlocked)> {
         let v = StoreCipher::new()?;
         let wrap = Wrap::for_source(key_source)?;
-        let vault =
-            Vault { key_source, cipher: wrap.seal(&v, pass)?, wrap, accounts: Vec::new(), active: None, duress: None };
+        let vault = Vault {
+            version: VERSION,
+            key_source,
+            cipher: wrap.seal(&v, pass)?,
+            wrap,
+            accounts: Vec::new(),
+            active: None,
+            duress: None,
+        };
         Ok((vault, Unlocked { cipher: Arc::new(v) }))
     }
 
@@ -387,6 +437,7 @@ mod tests {
         // 旧形式（wrap フィールドが無い = PBKDF2）の保管庫を作る
         let v = StoreCipher::new().unwrap();
         let mut vault = Vault {
+            version: 0,
             key_source: KeySource::Wrapped,
             cipher: v.export("pass").unwrap(),
             wrap: Wrap::Pbkdf2,
@@ -414,5 +465,79 @@ mod tests {
         assert_eq!(vault.wrap, Wrap::Raw);
         assert!(vault.unlock("0123456789abcdef").is_ok());
         assert!(vault.unlock("0123456789abcdee").is_err());
+    }
+
+    fn oauth_session(token: &str) -> StoredSession {
+        StoredSession::OAuth(
+            serde_json::from_value(serde_json::json!({
+                "client_id": "CLIENT",
+                "user_id": "@bob:example.org",
+                "device_id": "DEVICE2",
+                "access_token": token,
+                "refresh_token": "refresh-1"
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// テスト用の保管庫を作り直す: GINZO_FIXTURE=<ファイル> cargo test -- --ignored write_vault_fixture
+    /// 形式を変えて VERSION を上げたときだけ使い、古い版のファイルは残しておくこと
+    #[test]
+    #[ignore]
+    fn write_vault_fixture() {
+        let (mut vault, u) = Vault::new(KeySource::Wrapped, "fixture-pass").unwrap();
+        let a = AccountSecret { session: session("tok-1"), store_key: "STOREKEY-A".into() };
+        let b = AccountSecret { session: oauth_session("tok-2"), store_key: "STOREKEY-B".into() };
+        vault.put(&u, "accounts/a", "https://example.org", &a).unwrap();
+        vault.put(&u, "accounts/b", "https://example.org", &b).unwrap();
+        vault.set_revocation("accounts/b", Some("https://example.org/revoke".into()));
+        vault.active = Some("accounts/b".into());
+        vault.set_duress(&u, Some("fixture-duress")).unwrap();
+        vault.set_duress_logout(&u, &[info("tok-1")]).unwrap();
+        std::fs::write(std::env::var("GINZO_FIXTURE").unwrap(), serde_json::to_string(&vault).unwrap()).unwrap();
+    }
+
+    /// これまでに配った形式の保管庫が、今の版でも全部開けること
+    #[test]
+    fn opens_every_released_format() {
+        for json in [include_str!("testdata/vault-v0.json"), include_str!("testdata/vault-v1.json")] {
+            let vault = Vault::parse(json).unwrap();
+            // 保存し直すと今の番号が付き、中身は変わらない
+            let saved = serde_json::to_string(&vault).unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&saved).unwrap()["version"], VERSION);
+            for vault in [vault, Vault::parse(&saved).unwrap()] {
+                let u = vault.unlock("fixture-pass").unwrap();
+                assert_eq!(vault.active.as_deref(), Some("accounts/b"));
+                assert_eq!(vault.accounts.len(), 2);
+                assert!(vault.accounts[1].oauth);
+                assert_eq!(vault.accounts[1].revocation_endpoint.as_deref(), Some("https://example.org/revoke"));
+
+                let a = vault.secret(&u, "accounts/a").unwrap();
+                assert_eq!(a.store_key, "STOREKEY-A");
+                let StoredSession::Matrix(m) = &a.session else { panic!("not a password session") };
+                assert_eq!(m.tokens.access_token, "tok-1");
+
+                let b = vault.secret(&u, "accounts/b").unwrap();
+                assert_eq!(b.store_key, "STOREKEY-B");
+                let StoredSession::OAuth(o) = &b.session else { panic!("not an OAuth session") };
+                assert_eq!(o.user.tokens.access_token, "tok-2");
+                assert_eq!(o.user.tokens.refresh_token.as_deref(), Some("refresh-1"));
+
+                assert!(vault.is_duress("fixture-duress"));
+                assert_eq!(vault.duress_logout("fixture-duress")[0].access_token, "tok-1");
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_newer_format() {
+        let newer = VERSION + 1;
+        // ほかの項目の形が変わっていても「新しい版」と分かる
+        let json = format!(r#"{{"version":{newer},"cipher":"changed"}}"#);
+        assert!(Vault::parse(&json).err().unwrap().is::<NewerVault>());
+        assert!(Vault::check_version(&json).is_err());
+        // 壊れたファイルは「新しい版」とは言わない
+        assert!(!Vault::parse("{broken").err().unwrap().is::<NewerVault>());
+        assert!(Vault::check_version("{broken").is_ok());
     }
 }
