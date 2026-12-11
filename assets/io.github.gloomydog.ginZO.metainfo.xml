@@ -52,6 +52,11 @@
     <category>InstantMessaging</category>
   </categories>
   <releases>
+    <release version="0.4.1" date="2026-12-11">
+      <description>
+        <p>Fixes for encryption setup on new accounts and for messages restored from key backup.</p>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-12-09">
       <description>
         <p>Room settings and moderation, public room directory, message search, image paste, stable polls and color themes.</p>
